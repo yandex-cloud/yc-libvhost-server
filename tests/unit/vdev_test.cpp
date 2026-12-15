@@ -155,7 +155,8 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
     CU_ASSERT_FATAL(features & (1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK));
 
     /* this is the last request that can't be acknowledged */
-    features = 1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK;
+    features = (1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK) |
+               (1ull << VHOST_USER_PROTOCOL_F_LOG_SHMFD);
     client_send(sock, VHOST_USER_SET_PROTOCOL_FEATURES, &features,
                 sizeof(features));
 
@@ -790,6 +791,10 @@ static void replace_log_test(void)
 
     bool released = sem_wait_timeout(&env.unregistered, 5);
     CU_ASSERT(released);
+
+    struct vhost_user_log log = {page_size, 0};
+    client_request(env.sock, VHOST_USER_SET_LOG_BASE, log, log_fd);
+    CU_ASSERT(guest_mem_is_mapped(log_fd));
 
     close(log_fd);
     stop_test_env_fini(&env, released);
