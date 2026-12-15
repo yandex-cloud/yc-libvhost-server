@@ -95,22 +95,25 @@ void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
         return;
     }
 
-    /* this is internal function, overflown ranges shouldn't reach here */
-    VHD_ASSERT(gpa + len > gpa);
-
-    last = gpa + len - 1;
     start = gpa / VHOST_LOG_PAGE;
     if (unlikely(start >= max_bits)) {
-        VHD_LOG_ERROR("range 0x%" PRIx64 "-0x%" PRIx64 " beyond log size %zu",
-                      gpa, last, log->size);
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + %zu beyond log size %zu",
+                      gpa, len, log->size);
         return;
     }
 
-    end = last / VHOST_LOG_PAGE + 1;
-    if (unlikely(end > max_bits)) {
-        VHD_LOG_ERROR("range 0x%" PRIx64 "-0x%" PRIx64 " beyond log size %zu",
-                      gpa, last, log->size);
+    if (unlikely(__builtin_add_overflow(gpa, len - 1, &last))) {
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + %zu overflows uint64",
+                      gpa, len);
         end = max_bits;
+    } else {
+        end = last / VHOST_LOG_PAGE + 1;
+        if (unlikely(end > max_bits)) {
+            VHD_LOG_ERROR("range 0x%" PRIx64 "-0x%" PRIx64
+                          " beyond log size %zu",
+                          gpa, last, log->size);
+            end = max_bits;
+        }
     }
 
     bitmap_set_atomic(log->base, start, end);
