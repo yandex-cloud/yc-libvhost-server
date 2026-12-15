@@ -52,6 +52,8 @@ static void bitmap_set_atomic(unsigned long *map, size_t start, size_t end)
     unsigned start_in_word = start % bits_per_word;
     unsigned end_in_word = end % bits_per_word;
 
+    VHD_ASSERT(start < end);
+
     /* first partial word */
     if (start_in_word && start_idx < end_idx) {
         atomic_or_le_ulong(&map[start_idx], ~0UL << start_in_word);
@@ -83,6 +85,7 @@ static void bitmap_set_atomic(unsigned long *map, size_t start, size_t end)
 void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
                               size_t len)
 {
+    size_t max_bits = log->size * 8;
     size_t start;
     size_t end;
 
@@ -94,12 +97,17 @@ void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
     VHD_ASSERT(gpa + len > gpa);
 
     start = gpa / VHOST_LOG_PAGE;
-    end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
-
-    if (end > log->size * 8) {
+    if (unlikely(start >= max_bits)) {
         VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
                       gpa + len - 1, log->size);
-        end = log->size * 8;
+        return;
+    }
+
+    end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
+    if (unlikely(end > max_bits)) {
+        VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
+                      gpa + len - 1, log->size);
+        end = max_bits;
     }
 
     bitmap_set_atomic(log->base, start, end);
