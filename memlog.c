@@ -83,11 +83,18 @@ static void bitmap_set_atomic(unsigned long *map, size_t start, size_t end)
 void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
                               size_t len)
 {
-    size_t start = gpa / VHOST_LOG_PAGE;
-    size_t end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
+    size_t start;
+    size_t end;
+
+    if (unlikely(len == 0)) {
+        return;
+    }
 
     /* this is internal function, overflown ranges shouldn't reach here */
     VHD_ASSERT(gpa + len > gpa);
+
+    start = gpa / VHOST_LOG_PAGE;
+    end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
 
     if (end > log->size * 8) {
         VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
@@ -101,6 +108,10 @@ void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
 void vhd_mark_range_dirty(struct vhd_memory_log *log,
                           struct vhd_memory_map *mm, void *ptr, size_t len)
 {
+    if (unlikely(len == 0)) {
+        return;
+    }
+
     uint64_t gpa = ptr_to_gpa(mm, ptr);
     if (gpa != TRANSLATION_FAILED) {
         vhd_mark_gpa_range_dirty(log, gpa, len);
