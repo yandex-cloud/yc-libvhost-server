@@ -1,17 +1,17 @@
 #include <errno.h>
+#include <poll.h>
 #include <semaphore.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 #include <sys/eventfd.h>
-#include <poll.h>
-#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <string>
 #include <thread>
@@ -39,8 +39,8 @@ static constexpr size_t vring_mem_size = 3 * page_size;
 /* a page for the header and status of a request, followed by its data */
 static constexpr size_t req_mem_offset = num_queues * vring_mem_size;
 static constexpr size_t req_data_size = page_size;
-static constexpr size_t guest_mem_size = req_mem_offset + page_size +
-                                         req_data_size;
+static constexpr size_t guest_mem_size =
+    req_mem_offset + page_size + req_data_size;
 /* the library maps the memory on its own and only uses this as a lookup key */
 static constexpr uint64_t guest_mem_uva = 0x100000000ull;
 
@@ -56,8 +56,7 @@ static int client_connect(const char *path)
 
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-    CU_ASSERT_FATAL(connect(sock, (struct sockaddr *)&addr,
-                            sizeof(addr)) == 0);
+    CU_ASSERT_FATAL(connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0);
     return sock;
 }
 
@@ -127,13 +126,13 @@ static void client_request(int sock, uint32_t req, const T &payload,
 static void client_set_vring_enable(int sock, uint32_t index, bool enable,
                                     bool wait)
 {
-    struct vhost_user_vring_state state = { index, enable };
+    struct vhost_user_vring_state state = {index, enable};
 
     client_send(sock, VHOST_USER_SET_VRING_ENABLE, &state, sizeof(state), -1,
                 true);
     if (wait) {
-        CU_ASSERT_FATAL(client_recv_u64(sock,
-                                        VHOST_USER_SET_VRING_ENABLE) == 0);
+        CU_ASSERT_FATAL(client_recv_u64(sock, VHOST_USER_SET_VRING_ENABLE) ==
+                        0);
     }
 }
 
@@ -183,8 +182,8 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
 static void client_setup_vring(int sock, uint32_t i)
 {
     uint64_t base = guest_mem_uva + i * vring_mem_size;
-    struct vhost_user_vring_state num = { i, queue_size };
-    struct vhost_user_vring_state last_avail = { i, 0 };
+    struct vhost_user_vring_state num = {i, queue_size};
+    struct vhost_user_vring_state last_avail = {i, 0};
     struct vhost_user_vring_addr addr = {};
     uint64_t vring_idx = i;
     int callfd = eventfd(0, EFD_CLOEXEC);
@@ -245,7 +244,7 @@ static void client_start_vrings(int sock)
 /* Wait until a reply arrives on @sock, return false on timeout */
 static bool client_wait_reply(int sock, int timeout_ms)
 {
-    struct pollfd pfd = { sock, POLLIN, 0 };
+    struct pollfd pfd = {sock, POLLIN, 0};
     int ret;
 
     do {
@@ -274,14 +273,14 @@ static void guest_add_read_req(int memfd, uint32_t i)
     uint64_t base = i * vring_mem_size;
     struct virtio_blk_req_hdr hdr = {};
     struct virtq_desc desc[] = {
-        { req_mem_offset, sizeof(hdr), VIRTQ_DESC_F_NEXT, 1 },
-        { req_mem_offset + page_size, req_data_size,
-          VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, 2 },
+        {req_mem_offset, sizeof(hdr), VIRTQ_DESC_F_NEXT, 1},
+        {req_mem_offset + page_size, req_data_size,
+         VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, 2},
         /* status */
-        { req_mem_offset + sizeof(hdr), 1, VIRTQ_DESC_F_WRITE, 0 },
+        {req_mem_offset + sizeof(hdr), 1, VIRTQ_DESC_F_WRITE, 0},
     };
     /* flags, idx, ring[0] */
-    uint16_t avail[] = { 0, 1, 0 };
+    uint16_t avail[] = {0, 1, 0};
 
     hdr.type = VIRTIO_BLK_T_IN;
 
@@ -342,7 +341,7 @@ static void ctl_query_fn(struct vhd_work *work, void *opaque)
  */
 static void wait_in_ctl(struct vhd_vdev *vdev, bool (*pred)(struct vhd_vdev *))
 {
-    struct ctl_query query = { vdev, pred };
+    struct ctl_query query = {vdev, pred};
 
     while (!vhd_submit_ctl_work_and_wait(ctl_query_fn, &query)) {
         usleep(1000);
@@ -452,9 +451,8 @@ static void unregister_during_vring_msg_test(void)
     std::thread unregister_thread([&]() {
         vhd_unregister_blockdev(vdev, unregister_complete, &unregistered);
     });
-    wait_in_ctl(vdev, [](struct vhd_vdev *vdev) {
-        return vdev->conn_handler == NULL;
-    });
+    wait_in_ctl(
+        vdev, [](struct vhd_vdev *vdev) { return vdev->conn_handler == NULL; });
 
     sem_post(&stall.release);
     unregister_thread.join();
@@ -579,8 +577,8 @@ static void release_probe_bh(void *opaque)
 {
     struct release_probe *probe = (struct release_probe *)opaque;
 
-    probe->released_early = sem_wait_timeout(probe->unregistered,
-                                             release_probe_timeout_sec);
+    probe->released_early =
+        sem_wait_timeout(probe->unregistered, release_probe_timeout_sec);
     if (probe->released_early) {
         /* keep the final check in the test working */
         sem_post(probe->unregistered);
@@ -623,8 +621,8 @@ static void get_vring_base_vs_disconnect_test(void)
 {
     struct stop_test_env env;
     struct rq_stall stall;
-    struct release_probe probe = { &env.unregistered, false, {} };
-    struct vhost_user_vring_state state = { 0, 0 };
+    struct release_probe probe = {&env.unregistered, false, {}};
+    struct vhost_user_vring_state state = {0, 0};
 
     stop_test_env_init(&env);
     sem_init(&probe.done, 0, 0);
@@ -677,7 +675,7 @@ static void failed_start_vs_disconnect_test(void)
 {
     struct stop_test_env env;
     struct rq_stall stall1, stall2;
-    struct release_probe probe = { &env.unregistered, false, {} };
+    struct release_probe probe = {&env.unregistered, false, {}};
 
     stop_test_env_init(&env);
     sem_init(&probe.done, 0, 0);
@@ -777,6 +775,26 @@ static void reconnect_after_drain_test(void)
     stop_test_env_fini(&env, released);
 }
 
+static void replace_log_test(void)
+{
+    struct stop_test_env env;
+
+    stop_test_env_init(&env);
+
+    int log_fd = memfd_create("dirty_log_a", MFD_CLOEXEC);
+
+    CU_ASSERT_FATAL(log_fd >= 0);
+    CU_ASSERT_FATAL(ftruncate(log_fd, page_size) == 0);
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    close(log_fd);
+    stop_test_env_fini(&env, released);
+}
+
 int main(void)
 {
     int res = 0;
@@ -796,6 +814,7 @@ int main(void)
     CU_ADD_TEST(suite, get_vring_base_vs_disconnect_test);
     CU_ADD_TEST(suite, failed_start_vs_disconnect_test);
     CU_ADD_TEST(suite, reconnect_after_drain_test);
+    CU_ADD_TEST(suite, replace_log_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
