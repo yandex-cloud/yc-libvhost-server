@@ -1740,7 +1740,7 @@ static int vhost_set_vring_addr(struct vhd_vdev *vdev, const void *payload,
 static int set_log_base_complete(struct vhd_vdev *vdev)
 {
     if (vdev->old_memlog) {
-        vhd_free(vdev->old_memlog);
+        vhd_memlog_free(vdev->old_memlog);
         vdev->old_memlog = NULL;
     }
 

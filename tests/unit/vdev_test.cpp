@@ -141,7 +141,8 @@ static void client_set_vring_enable(int sock, uint32_t index, bool enable,
  * Negotiate the features and set up the guest memory. If @memfd_out is given,
  * the guest memory fd is returned there for the caller to fill in and close.
  */
-static void client_setup_device(int sock, int *memfd_out = NULL)
+static void client_setup_device(int sock, int *memfd_out = NULL,
+                                uint64_t protocol_features = 0)
 {
     uint64_t features;
     struct vhost_user_mem_desc mem = {};
@@ -153,12 +154,12 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
 
     client_send(sock, VHOST_USER_GET_PROTOCOL_FEATURES, NULL, 0);
     features = client_recv_u64(sock, VHOST_USER_GET_PROTOCOL_FEATURES);
-    CU_ASSERT_FATAL(features & (1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK));
+    protocol_features |= 1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK;
+    CU_ASSERT_FATAL((features & protocol_features) == protocol_features);
 
     /* this is the last request that can't be acknowledged */
-    features = 1ull << VHOST_USER_PROTOCOL_F_REPLY_ACK;
-    client_send(sock, VHOST_USER_SET_PROTOCOL_FEATURES, &features,
-                sizeof(features));
+    client_send(sock, VHOST_USER_SET_PROTOCOL_FEATURES, &protocol_features,
+                sizeof(protocol_features));
 
     features = 1ull << VHOST_USER_F_PROTOCOL_FEATURES;
     client_request(sock, VHOST_USER_SET_FEATURES, features);
@@ -177,6 +178,18 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
     } else {
         close(memfd);
     }
+}
+
+/* Keep the fd open so the test can identify the log in /proc/self/maps. */
+static int client_set_log_base(int sock, const char *name)
+{
+    struct vhost_user_log log = { page_size, 0 };
+    int fd = memfd_create(name, MFD_CLOEXEC);
+
+    CU_ASSERT_FATAL(fd >= 0);
+    CU_ASSERT_FATAL(ftruncate(fd, log.size) == 0);
+    client_request(sock, VHOST_USER_SET_LOG_BASE, log, fd);
+    return fd;
 }
 
 /* Configure a vring up to the point where SET_VRING_KICK starts it */
@@ -290,8 +303,8 @@ static void guest_add_read_req(int memfd, uint32_t i)
     guest_write(memfd, base + page_size, avail, sizeof(avail));
 }
 
-/* Check if the guest memory is still mapped by the library */
-static bool guest_mem_is_mapped(int memfd)
+/* Check if the library still maps the file backing guest memory or a log. */
+static bool memfd_is_mapped(int memfd)
 {
     struct stat st;
     FILE *maps;
@@ -316,6 +329,7 @@ static bool guest_mem_is_mapped(int memfd)
                  ino == st.st_ino;
     }
 
+    CU_ASSERT(mapped || feof(maps));
     free(line);
     fclose(maps);
     return mapped;
@@ -498,7 +512,8 @@ struct stop_test_env {
     struct vhd_io *submitted_io;
 };
 
-static void stop_test_env_init(struct stop_test_env *env)
+static void stop_test_env_init(struct stop_test_env *env,
+                               uint64_t protocol_features = 0)
 {
     struct vhd_bdev_info bdev_info = {};
 
@@ -535,7 +550,7 @@ static void stop_test_env_init(struct stop_test_env *env)
     CU_ASSERT_FATAL(env->vdev != NULL);
 
     env->sock = client_connect(env->socket_path.c_str());
-    client_setup_device(env->sock, &env->memfd);
+    client_setup_device(env->sock, &env->memfd, protocol_features);
 }
 
 static void stop_test_env_fini(struct stop_test_env *env, bool released)
@@ -761,19 +776,51 @@ static void reconnect_after_drain_test(void)
     client_send(env.sock, VHOST_USER_GET_FEATURES, NULL, 0);
 
     CU_ASSERT(!client_wait_reply(env.sock, 1000));
-    CU_ASSERT(guest_mem_is_mapped(env.memfd));
+    CU_ASSERT(memfd_is_mapped(env.memfd));
 
     vhd_complete_bio(env.submitted_io, VHD_BDEV_SUCCESS);
 
     CU_ASSERT_FATAL(client_wait_reply(env.sock, 5000));
     client_recv_u64(env.sock, VHOST_USER_GET_FEATURES);
-    CU_ASSERT(!guest_mem_is_mapped(env.memfd));
+    CU_ASSERT(!memfd_is_mapped(env.memfd));
 
     vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
 
     bool released = sem_wait_timeout(&env.unregistered, 5);
     CU_ASSERT(released);
 
+    stop_test_env_fini(&env, released);
+}
+
+/*
+ * The old dirty log must be unmapped by the time SET_LOG_BASE replies.
+ * The replacement stays mapped until the device is unregistered.
+ */
+static void replace_log_test(void)
+{
+    struct stop_test_env env;
+    int old_log_fd, new_log_fd;
+
+    stop_test_env_init(&env, 1ull << VHOST_USER_PROTOCOL_F_LOG_SHMFD);
+
+    old_log_fd = client_set_log_base(env.sock, "dirty_log_a");
+    CU_ASSERT(memfd_is_mapped(old_log_fd));
+
+    new_log_fd = client_set_log_base(env.sock, "dirty_log_b");
+    CU_ASSERT(!memfd_is_mapped(old_log_fd));
+    CU_ASSERT(memfd_is_mapped(new_log_fd));
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+    if (released) {
+        CU_ASSERT(!memfd_is_mapped(old_log_fd));
+        CU_ASSERT(!memfd_is_mapped(new_log_fd));
+    }
+
+    close(new_log_fd);
+    close(old_log_fd);
     stop_test_env_fini(&env, released);
 }
 
@@ -796,6 +843,7 @@ int main(void)
     CU_ADD_TEST(suite, get_vring_base_vs_disconnect_test);
     CU_ADD_TEST(suite, failed_start_vs_disconnect_test);
     CU_ADD_TEST(suite, reconnect_after_drain_test);
+    CU_ADD_TEST(suite, replace_log_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
