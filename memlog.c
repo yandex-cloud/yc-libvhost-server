@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <string.h>
 #include <endian.h>
 
@@ -52,6 +53,8 @@ static void bitmap_set_atomic(unsigned long *map, size_t start, size_t end)
     unsigned start_in_word = start % bits_per_word;
     unsigned end_in_word = end % bits_per_word;
 
+    VHD_ASSERT(start < end);
+
     /* first partial word */
     if (start_in_word && start_idx < end_idx) {
         atomic_or_le_ulong(&map[start_idx], ~0UL << start_in_word);
@@ -83,16 +86,34 @@ static void bitmap_set_atomic(unsigned long *map, size_t start, size_t end)
 void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
                               size_t len)
 {
-    size_t start = gpa / VHOST_LOG_PAGE;
-    size_t end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
+    size_t max_bits = log->size * 8;
+    size_t start;
+    size_t end;
+    uint64_t last;
 
-    /* this is internal function, overflown ranges shouldn't reach here */
-    VHD_ASSERT(gpa + len > gpa);
+    if (unlikely(len == 0)) {
+        return;
+    }
 
-    if (end > log->size * 8) {
-        VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
-                      gpa + len - 1, log->size);
-        end = log->size * 8;
+    start = gpa / VHOST_LOG_PAGE;
+    if (unlikely(start >= max_bits)) {
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + 0x%zx beyond log size %zx",
+                      gpa, len, log->size);
+        return;
+    }
+
+    if (unlikely(__builtin_add_overflow(gpa, len - 1, &last))) {
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + 0x%zx overflows uint64",
+                      gpa, len);
+        end = max_bits;
+    } else {
+        end = last / VHOST_LOG_PAGE + 1;
+        if (unlikely(end > max_bits)) {
+            VHD_LOG_ERROR("range 0x%" PRIx64 "-0x%" PRIx64
+                          " beyond log size %zx",
+                          gpa, last, log->size);
+            end = max_bits;
+        }
     }
 
     bitmap_set_atomic(log->base, start, end);
@@ -101,6 +122,10 @@ void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
 void vhd_mark_range_dirty(struct vhd_memory_log *log,
                           struct vhd_memory_map *mm, void *ptr, size_t len)
 {
+    if (unlikely(len == 0)) {
+        return;
+    }
+
     uint64_t gpa = ptr_to_gpa(mm, ptr);
     if (gpa != TRANSLATION_FAILED) {
         vhd_mark_gpa_range_dirty(log, gpa, len);
