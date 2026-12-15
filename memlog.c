@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <string.h>
 #include <endian.h>
 
@@ -88,26 +89,31 @@ void vhd_mark_gpa_range_dirty(struct vhd_memory_log *log, uint64_t gpa,
     size_t max_bits = log->size * 8;
     size_t start;
     size_t end;
+    uint64_t last;
 
     if (unlikely(len == 0)) {
         return;
     }
 
-    /* this is internal function, overflown ranges shouldn't reach here */
-    VHD_ASSERT(gpa + len > gpa);
-
     start = gpa / VHOST_LOG_PAGE;
     if (unlikely(start >= max_bits)) {
-        VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
-                      gpa + len - 1, log->size);
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + 0x%zx beyond log size %zx",
+                      gpa, len, log->size);
         return;
     }
 
-    end = (gpa + len - 1) / VHOST_LOG_PAGE + 1;
-    if (unlikely(end > max_bits)) {
-        VHD_LOG_ERROR("range 0x%zx-0x%zx beyond log size %zx", gpa,
-                      gpa + len - 1, log->size);
+    if (unlikely(__builtin_add_overflow(gpa, len - 1, &last))) {
+        VHD_LOG_ERROR("range 0x%" PRIx64 " + 0x%zx overflows uint64",
+                      gpa, len);
         end = max_bits;
+    } else {
+        end = last / VHOST_LOG_PAGE + 1;
+        if (unlikely(end > max_bits)) {
+            VHD_LOG_ERROR("range 0x%" PRIx64 "-0x%" PRIx64
+                          " beyond log size %zx",
+                          gpa, last, log->size);
+            end = max_bits;
+        }
     }
 
     bitmap_set_atomic(log->base, start, end);
