@@ -455,14 +455,13 @@ static void refresh_config_geometry(struct virtio_blk_config *config)
 
 uint64_t virtio_blk_get_total_blocks(struct virtio_blk_dev *dev)
 {
-    return dev->config.capacity >> dev->config.topology.physical_block_exp;
+    return dev->config.capacity / dev->sectors_per_block;
 }
 
 void virtio_blk_set_total_blocks(struct virtio_blk_dev *dev,
                                  uint64_t total_blocks)
 {
-    uint64_t new_capacity =
-        total_blocks << dev->config.topology.physical_block_exp;
+    uint64_t new_capacity = total_blocks * dev->sectors_per_block;
 
     if (new_capacity > dev->config.capacity) {
         VHD_LOG_INFO("virtio-blk resize: %" PRIu64 " -> %" PRIu64,
@@ -502,9 +501,8 @@ void virtio_blk_init_dev(
      */
     VHD_STATIC_ASSERT(VHD_SECTOR_SIZE == VIRTIO_BLK_SECTOR_SIZE);
 
-    /* capacity in 512 byte virtio sectors */
-    dev->config.capacity =
-        (bdev->total_blocks * bdev->block_size) / VIRTIO_BLK_SECTOR_SIZE;
+    dev->sectors_per_block = bdev->block_size / VIRTIO_BLK_SECTOR_SIZE;
+    dev->config.capacity = bdev->total_blocks * dev->sectors_per_block;
 
     sector_size = vhd_blockdev_sector_size(bdev);
 
