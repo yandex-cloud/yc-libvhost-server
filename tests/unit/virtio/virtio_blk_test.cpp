@@ -1,4 +1,6 @@
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <queue>
 #include <memory>
@@ -168,6 +170,8 @@ struct test_bdev {
 
     std::queue<std::shared_ptr<bdev_request>> requests;
     std::queue<std::shared_ptr<bdev_request>> completed_requests;
+    void (*custom_io_handler)(struct vhd_io *, void *) = nullptr;
+    void *custom_io_arg = nullptr;
 
     std::vector<uint8_t> blocks;
 
@@ -243,6 +247,11 @@ struct test_bdev {
 
     void handle_io(struct vhd_io *io)
     {
+        if (custom_io_handler) {
+            custom_io_handler(io, custom_io_arg);
+            return;
+        }
+
         struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
         vhd_buffer *pbuf;
         uint64_t block, rem_blocks;
@@ -908,6 +917,400 @@ static void write_zeroes_no_write_zeroes_support_test()
     CU_ASSERT(status == VIRTIO_BLK_S_UNSUPP);
 }
 
+static void unaligned_header_test()
+{
+    test_bdev bdev;
+    for (uint64_t block = 0; block < bdev.total_blocks(); ++block) {
+        bdev.set_block(block, 0x5A);
+    }
+
+    std::vector<uint8_t> raw_hdr(sizeof(virtio_blk_req_hdr) + 1, 0);
+    std::vector<uint8_t> buf(bdev.block_size(), 0);
+    uint8_t status = 0xFF;
+
+    virtio_blk_req_hdr hdr{};
+    hdr.type = VIRTIO_BLK_T_IN;
+    hdr.sector = bdev.blocks_to_sectors(2);
+    memcpy(raw_hdr.data() + 1, &hdr, sizeof(hdr));
+
+    bdev.custom_io_arg = &bdev;
+    bdev.custom_io_handler = [](struct vhd_io *io, void *arg) {
+        auto *dev = static_cast<test_bdev *>(arg);
+        struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
+        CU_ASSERT(bio->type == VHD_BDEV_READ);
+        CU_ASSERT(bio->first_sector == dev->blocks_to_sectors(2));
+        CU_ASSERT(bio->total_sectors == dev->blocks_to_sectors(1));
+        memcpy(bio->sglist.buffers[0].base, dev->get_block(2),
+               bio->sglist.buffers[0].len);
+        io->status = VHD_BDEV_SUCCESS;
+        io->completion_handler(io);
+    };
+
+    std::vector<q_iovec> buffers {
+        {raw_hdr.data() + 1, sizeof(hdr), iodir::device_read},
+        {buf.data(), buf.size(), iodir::device_write},
+        {&status, sizeof(status), iodir::device_write},
+    };
+    bdev.execute_request(buffers);
+    CU_ASSERT(status == VIRTIO_BLK_S_OK);
+    validate_buffer(buf.data(), bdev.blocks_to_sectors(1), 0x5A);
+
+    // Also verify unaligned discard segment
+    std::vector<uint8_t> raw_seg(sizeof(virtio_blk_discard_write_zeroes) + 1, 0);
+    virtio_blk_discard_write_zeroes seg{};
+    seg.sector = bdev.blocks_to_sectors(4);
+    seg.num_sectors = bdev.blocks_to_sectors(2);
+    memcpy(raw_seg.data() + 1, &seg, sizeof(seg));
+
+    hdr.type = VIRTIO_BLK_T_DISCARD;
+    hdr.sector = 0;
+    memcpy(raw_hdr.data() + 1, &hdr, sizeof(hdr));
+    status = 0xFF;
+
+    bdev.custom_io_arg = &bdev;
+    bdev.custom_io_handler = [](struct vhd_io *io, void *arg) {
+        auto *dev = static_cast<test_bdev *>(arg);
+        struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
+        CU_ASSERT(bio->type == VHD_BDEV_DISCARD);
+        CU_ASSERT(bio->first_sector == dev->blocks_to_sectors(4));
+        CU_ASSERT(bio->total_sectors == dev->blocks_to_sectors(2));
+        io->status = VHD_BDEV_SUCCESS;
+        io->completion_handler(io);
+    };
+
+    std::vector<q_iovec> discard_buffers {
+        {raw_hdr.data() + 1, sizeof(hdr), iodir::device_read},
+        {raw_seg.data() + 1, sizeof(seg), iodir::device_read},
+        {&status, sizeof(status), iodir::device_write},
+    };
+    bdev.execute_request(discard_buffers);
+    CU_ASSERT(status == VIRTIO_BLK_S_OK);
+}
+
+static void header_toctou_test()
+{
+    test_bdev bdev;
+    shared_mem shm(sizeof(virtio_blk_req_hdr));
+    auto *host_hdr = static_cast<virtio_blk_req_hdr *>(shm.host);
+    auto *guest_hdr = static_cast<volatile virtio_blk_req_hdr *>(shm.guest);
+
+    std::vector<uint8_t> write_buf(bdev.block_size(), 0x11);
+    std::vector<uint8_t> read_buf(bdev.block_size(), 0);
+    uint8_t status = 0;
+
+    /*
+     * Provide both a device-readable and a device-writable data buffer so
+     * that if a req->type TOCTOU causes handle_inout() to take the write
+     * branch after dispatching a read, the write branch would have valid
+     * data buffers and submit VHD_BDEV_WRITE.
+     */
+    std::vector<q_iovec> buffers {
+        {host_hdr, sizeof(*host_hdr), iodir::device_read},
+        {write_buf.data(), write_buf.size(), iodir::device_read},
+        {read_buf.data(), read_buf.size(), iodir::device_write},
+        {&status, sizeof(status), iodir::device_write},
+    };
+    uint16_t head = bdev.qdata.build_descriptor_chain(buffers);
+
+    auto dispatch_one = [&]() -> bool {
+        status = 0xFF;
+        bdev.qdata.publish_avail(head);
+        if (virtio_blk_dispatch_requests(&bdev.vdev, &bdev.vq) != 0) {
+            return false;
+        }
+        auto used = bdev.qdata.collect_used();
+        return used.size() == 1 && used.front().id == head;
+    };
+
+    auto saved_log_fn = g_log_fn;
+
+    /* Phase 1: req->type between READ and unsupported FLUSH */
+    {
+        struct check_ctx {
+            test_bdev *dev;
+            size_t io_calls;
+            bool saw_invalid_io;
+        } ctx = { &bdev, 0, false };
+
+        bdev.custom_io_arg = &ctx;
+        bdev.custom_io_handler = [](struct vhd_io *io, void *arg) {
+            auto *c = static_cast<check_ctx *>(arg);
+            struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
+            c->io_calls++;
+            if (bio->type != VHD_BDEV_READ ||
+                bio->total_sectors != c->dev->blocks_to_sectors(1) ||
+                bio->first_sector > c->dev->total_sectors() - bio->total_sectors) {
+                c->saw_invalid_io = true;
+            }
+            io->status = VHD_BDEV_SUCCESS;
+            io->completion_handler(io);
+        };
+
+        /* Controlled valid and invalid iterations */
+        guest_hdr->type = VIRTIO_BLK_T_IN;
+        guest_hdr->reserved = 0;
+        guest_hdr->sector = 0;
+        CU_ASSERT(dispatch_one());
+        CU_ASSERT(status == VIRTIO_BLK_S_OK);
+        CU_ASSERT(ctx.io_calls == 1);
+        CU_ASSERT(!ctx.saw_invalid_io);
+
+        g_log_fn = nullptr;
+        guest_hdr->type = VIRTIO_BLK_T_FLUSH;
+        bool invalid_dispatched = dispatch_one();
+        g_log_fn = saved_log_fn;
+        CU_ASSERT(invalid_dispatched);
+        CU_ASSERT(status == VIRTIO_BLK_S_UNSUPP);
+        CU_ASSERT(ctx.io_calls == 1);
+
+        /* Concurrent stress coverage */
+        g_log_fn = nullptr;
+        guest_hdr->type = VIRTIO_BLK_T_IN;
+
+        std::atomic<bool> started{false};
+        std::atomic<bool> stop{false};
+        std::thread guest_writer([&]() {
+            started.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_relaxed)) {
+                guest_hdr->type = VIRTIO_BLK_T_IN;
+                guest_hdr->type = VIRTIO_BLK_T_FLUSH;
+            }
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        bool dispatch_ok = true;
+        bool status_ok = true;
+        for (int i = 0; i < 10000 && !ctx.saw_invalid_io; ++i) {
+            if (!dispatch_one()) {
+                dispatch_ok = false;
+                break;
+            }
+            if (status != VIRTIO_BLK_S_OK && status != VIRTIO_BLK_S_UNSUPP) {
+                status_ok = false;
+                break;
+            }
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        guest_writer.join();
+        g_log_fn = saved_log_fn;
+
+        CU_ASSERT(dispatch_ok);
+        CU_ASSERT(status_ok);
+        CU_ASSERT(!ctx.saw_invalid_io);
+    }
+
+    /* Phase 2: req->sector between valid (0) and OOB */
+    {
+        struct check_ctx {
+            test_bdev *dev;
+            size_t io_calls;
+            bool saw_invalid_io;
+        } ctx = { &bdev, 0, false };
+
+        const uint64_t oob_sector = bdev.total_sectors() + 100;
+        bdev.custom_io_arg = &ctx;
+        bdev.custom_io_handler = [](struct vhd_io *io, void *arg) {
+            auto *c = static_cast<check_ctx *>(arg);
+            struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
+            c->io_calls++;
+            if (bio->type != VHD_BDEV_READ ||
+                bio->total_sectors != c->dev->blocks_to_sectors(1) ||
+                bio->first_sector > c->dev->total_sectors() - bio->total_sectors) {
+                c->saw_invalid_io = true;
+            }
+            io->status = VHD_BDEV_SUCCESS;
+            io->completion_handler(io);
+        };
+
+        /* Controlled valid and invalid iterations */
+        guest_hdr->type = VIRTIO_BLK_T_IN;
+        guest_hdr->reserved = 0;
+        guest_hdr->sector = 0;
+        CU_ASSERT(dispatch_one());
+        CU_ASSERT(status == VIRTIO_BLK_S_OK);
+        CU_ASSERT(ctx.io_calls == 1);
+        CU_ASSERT(!ctx.saw_invalid_io);
+
+        g_log_fn = nullptr;
+        guest_hdr->sector = oob_sector;
+        bool invalid_dispatched = dispatch_one();
+        g_log_fn = saved_log_fn;
+        CU_ASSERT(invalid_dispatched);
+        CU_ASSERT(status == VIRTIO_BLK_S_IOERR);
+        CU_ASSERT(ctx.io_calls == 1);
+
+        /* Concurrent stress coverage */
+        g_log_fn = nullptr;
+        guest_hdr->sector = 0;
+
+        std::atomic<bool> started{false};
+        std::atomic<bool> stop{false};
+        std::thread guest_writer([&]() {
+            started.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_relaxed)) {
+                guest_hdr->sector = 0;
+                guest_hdr->sector = oob_sector;
+            }
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        bool dispatch_ok = true;
+        bool status_ok = true;
+        for (int i = 0; i < 10000 && !ctx.saw_invalid_io; ++i) {
+            if (!dispatch_one()) {
+                dispatch_ok = false;
+                break;
+            }
+            if (status != VIRTIO_BLK_S_OK && status != VIRTIO_BLK_S_IOERR) {
+                status_ok = false;
+                break;
+            }
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        guest_writer.join();
+        g_log_fn = saved_log_fn;
+
+        CU_ASSERT(dispatch_ok);
+        CU_ASSERT(status_ok);
+        CU_ASSERT(!ctx.saw_invalid_io);
+    }
+}
+
+static void discard_segment_toctou_test()
+{
+    test_bdev bdev;
+    /* Use 4096-byte logical sector size to also exercise discard alignment */
+    bdev.vdev.config.discard_sector_alignment = bdev.blocks_to_sectors(1);
+
+    shared_mem shm(sizeof(virtio_blk_discard_write_zeroes));
+    auto *host_seg = static_cast<virtio_blk_discard_write_zeroes *>(shm.host);
+    auto *guest_seg =
+        static_cast<volatile virtio_blk_discard_write_zeroes *>(shm.guest);
+
+    virtio_blk_req_hdr hdr{};
+    hdr.type = VIRTIO_BLK_T_DISCARD;
+    uint8_t status = 0;
+
+    std::vector<q_iovec> buffers {
+        {&hdr, sizeof(hdr), iodir::device_read},
+        {host_seg, sizeof(*host_seg), iodir::device_read},
+        {&status, sizeof(status), iodir::device_write},
+    };
+    uint16_t head = bdev.qdata.build_descriptor_chain(buffers);
+
+    const uint64_t valid_sectors = bdev.blocks_to_sectors(1);
+    const uint64_t oob_sector = bdev.total_sectors() + 100;
+    const uint32_t alignment = bdev.vdev.config.discard_sector_alignment;
+
+    auto dispatch_one = [&]() -> bool {
+        status = 0xFF;
+        bdev.qdata.publish_avail(head);
+        if (virtio_blk_dispatch_requests(&bdev.vdev, &bdev.vq) != 0) {
+            return false;
+        }
+        auto used = bdev.qdata.collect_used();
+        return used.size() == 1 && used.front().id == head;
+    };
+
+    auto saved_log_fn = g_log_fn;
+
+    struct check_ctx {
+        test_bdev *dev;
+        uint32_t alignment;
+        size_t io_calls;
+        bool saw_invalid_io;
+    } ctx = { &bdev, alignment, 0, false };
+
+    bdev.custom_io_arg = &ctx;
+    bdev.custom_io_handler = [](struct vhd_io *io, void *arg) {
+        auto *c = static_cast<check_ctx *>(arg);
+        struct vhd_bdev_io *bio = vhd_get_bdev_io(io);
+        c->io_calls++;
+        if (bio->type != VHD_BDEV_DISCARD ||
+            bio->total_sectors > c->dev->total_sectors() ||
+            bio->first_sector > c->dev->total_sectors() - bio->total_sectors ||
+            !VHD_IS_ALIGNED(bio->first_sector, c->alignment) ||
+            !VHD_IS_ALIGNED(bio->total_sectors, c->alignment)) {
+            c->saw_invalid_io = true;
+        }
+        io->status = VHD_BDEV_SUCCESS;
+        io->completion_handler(io);
+    };
+
+    /* Controlled valid and invalid iterations */
+    guest_seg->sector = 0;
+    guest_seg->num_sectors = valid_sectors;
+    CU_ASSERT(dispatch_one());
+    CU_ASSERT(status == VIRTIO_BLK_S_OK);
+    CU_ASSERT(ctx.io_calls == 1);
+    CU_ASSERT(!ctx.saw_invalid_io);
+
+    g_log_fn = nullptr;
+    guest_seg->sector = oob_sector;
+    guest_seg->num_sectors = valid_sectors;
+    bool oob_dispatched = dispatch_one();
+    uint8_t oob_status = status;
+
+    guest_seg->sector = 0;
+    guest_seg->num_sectors = 3;
+    bool unaligned_dispatched = dispatch_one();
+    uint8_t unaligned_status = status;
+    g_log_fn = saved_log_fn;
+
+    CU_ASSERT(oob_dispatched);
+    CU_ASSERT(oob_status == VIRTIO_BLK_S_IOERR);
+    CU_ASSERT(unaligned_dispatched);
+    CU_ASSERT(unaligned_status == VIRTIO_BLK_S_IOERR);
+    CU_ASSERT(ctx.io_calls == 1);
+
+    /* Concurrent stress coverage */
+    g_log_fn = nullptr;
+    guest_seg->sector = 0;
+    guest_seg->num_sectors = valid_sectors;
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::thread guest_writer([&]() {
+        started.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_relaxed)) {
+            guest_seg->sector = 0;
+            guest_seg->num_sectors = valid_sectors;
+            guest_seg->sector = oob_sector;
+            guest_seg->num_sectors = 3;
+        }
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    bool dispatch_ok = true;
+    bool status_ok = true;
+    for (int i = 0; i < 10000 && !ctx.saw_invalid_io; ++i) {
+        if (!dispatch_one()) {
+            dispatch_ok = false;
+            break;
+        }
+        if (status != VIRTIO_BLK_S_OK && status != VIRTIO_BLK_S_IOERR) {
+            status_ok = false;
+            break;
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    guest_writer.join();
+    g_log_fn = saved_log_fn;
+
+    CU_ASSERT(dispatch_ok);
+    CU_ASSERT(status_ok);
+    CU_ASSERT(!ctx.saw_invalid_io);
+}
+
 int main()
 {
     int res;
@@ -934,6 +1337,9 @@ int main()
     CU_ADD_TEST(suite, getid_test);
     CU_ADD_TEST(suite, discard_no_discard_support_test);
     CU_ADD_TEST(suite, write_zeroes_no_write_zeroes_support_test);
+    CU_ADD_TEST(suite, unaligned_header_test);
+    CU_ADD_TEST(suite, header_toctou_test);
+    CU_ADD_TEST(suite, discard_segment_toctou_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();

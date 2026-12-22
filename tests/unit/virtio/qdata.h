@@ -1,8 +1,12 @@
 #pragma once
 
 #include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 #include <functional>
+
+#include <CUnit/Basic.h>
 
 #include "virtio/virt_queue.h"
 
@@ -126,7 +130,7 @@ struct queue_data {
 
     uint16_t build_descriptor_chain(const std::vector<q_iovec> &chain)
     {
-        uint16_t head = next_free_desc;
+        uint16_t head = next_free_desc % qsz;
         virtq_desc *prev = nullptr;
 
         for (const auto &vec : chain) {
@@ -198,7 +202,7 @@ struct queue_data {
     void publish_avail(uint16_t head)
     {
         /* TODO: release semantics on idx */
-        avail_ring->ring[avail_ring->idx] = head;
+        avail_ring->ring[avail_ring->idx % qsz] = head;
         avail_ring->idx++;
     }
 
@@ -217,7 +221,7 @@ struct queue_data {
     std::vector<virtq_used_elem> collect_used()
     {
         std::vector<virtq_used_elem> used_heads;
-        while (last_used_idx < used_ring->idx) {
+        while (last_used_idx != used_ring->idx) {
             used_heads.push_back(used_ring->ring[last_used_idx % qsz]);
             last_used_idx++;
         }
@@ -252,6 +256,44 @@ struct desc_chain {
     {
         return desc_chain(true, buffers);
     }
+};
+
+/*
+ * Shared memory region mapped at two distinct virtual addresses (host and
+ * guest) backed by the same memfd, modeling guest RAM mapped via MAP_SHARED
+ * into the vhost-user server.
+ */
+struct shared_mem {
+    void *host = MAP_FAILED;
+    void *guest = MAP_FAILED;
+    size_t size = 0;
+
+    explicit shared_mem(size_t min_size)
+    {
+        size_t page_size = sysconf(_SC_PAGESIZE);
+        size = ((min_size + page_size - 1) / page_size) * page_size;
+        int fd = memfd_create("virtio_test_shm", MFD_CLOEXEC);
+        CU_ASSERT_FATAL(fd >= 0);
+        CU_ASSERT_FATAL(ftruncate(fd, size) == 0);
+        host = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        guest = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        CU_ASSERT_FATAL(host != MAP_FAILED);
+        CU_ASSERT_FATAL(guest != MAP_FAILED);
+    }
+
+    ~shared_mem()
+    {
+        if (host != MAP_FAILED) {
+            munmap(host, size);
+        }
+        if (guest != MAP_FAILED) {
+            munmap(guest, size);
+        }
+    }
+
+    shared_mem(const shared_mem &) = delete;
+    shared_mem &operator=(const shared_mem &) = delete;
 };
 
 } /* namespace virtio_test */
