@@ -282,7 +282,6 @@ static void virtq_zero_len_write_log_test(void)
     qdata.attach_virtq(&vq);
     vq.mm = mm;
     vq.log = ml.log;
-    vq.notify_fd = -1;
 
     /* Chain with zero-length write descriptor at GPA 0 + valid write at page 3 */
     desc_chain chain = desc_chain::with_buffers({
