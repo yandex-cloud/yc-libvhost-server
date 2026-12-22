@@ -183,6 +183,19 @@ static inline void vhd_free(void *p)
     free(p);
 }
 
+/*
+ * Copy data from guest shared memory into a local host buffer so subsequent
+ * reads observe stable local values. The compiler barrier on @dst prevents the
+ * optimizer from folding the memcpy() back into repeated loads from @src
+ * (TOCTOU / double-fetch). This does not provide whole-object atomicity
+ * against concurrent guest writes, so copied values must still be validated.
+ */
+static inline void vhd_copy_from_guest(void *dst, const void *src, size_t len)
+{
+    memcpy(dst, src, len);
+    __asm__ volatile("" :: "r"(dst) : "memory");
+}
+
 static inline char *vhd_strdup(const char *s) __attribute__((malloc));
 static inline char *vhd_strdup(const char *s)
 {
