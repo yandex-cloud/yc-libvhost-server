@@ -225,7 +225,7 @@ static void handle_discard_or_write_zeroes(struct virtio_blk_dev *dev,
         goto fail_request;
     }
 
-    memcpy(&seg, iov->iov_out[1].base, sizeof(seg));
+    vhd_copy_from_guest(&seg, iov->iov_out[1].base, sizeof(seg));
     if (!is_valid_block_range_req(seg.sector, seg.num_sectors,
                                   dev->config.capacity)) {
         goto fail_request;
