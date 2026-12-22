@@ -1,6 +1,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+#include <atomic>
+#include <thread>
 #include <vector>
 #include <deque>
 #include <memory>
@@ -842,6 +844,77 @@ static void inflight_recover_test(void)
     return;
 }
 
+static void inflight_used_id_toctou_test(void)
+{
+    queue_data qdata(4);
+    size_t used_size = sizeof(virtq_used) +
+        sizeof(virtq_used_elem) * qdata.qsz + sizeof(uint16_t);
+    shared_mem used_shm(used_size);
+
+    qdata.used_ring = static_cast<virtq_used *>(used_shm.host);
+    auto *guest_used = static_cast<volatile virtq_used *>(used_shm.guest);
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+
+    desc_chain chain = desc_chain::with_buffers({
+        {0x00001000, 0x1000},
+    });
+    uint16_t head = qdata.build_descriptor_chain(chain.buffers);
+
+    auto saved_log_fn = g_log_fn;
+    g_log_fn = nullptr;
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop{false};
+    std::thread guest_writer([&]() {
+        started.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_relaxed)) {
+            guest_used->ring[0].id = 0xFFFF;
+            guest_used->ring[1].id = 0xFFFF;
+            guest_used->ring[2].id = 0xFFFF;
+            guest_used->ring[3].id = 0xFFFF;
+        }
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    bool kick_ok = true;
+    bool saw_corrupt_inflight = false;
+    int completed = 0;
+    for (int i = 0; i < 50000 && !saw_corrupt_inflight; ++i) {
+        virtio_iov *dequeued_iov = nullptr;
+        qdata.publish_avail(head);
+        int res = qdata.kick_virtq(&vq, [&](virtio_iov *iov) {
+            dequeued_iov = iov;
+        });
+        if (res != 0 || dequeued_iov == nullptr) {
+            kick_ok = false;
+            break;
+        }
+
+        qdata.commit_buffers(&vq, dequeued_iov, 0);
+        completed++;
+
+        if (qdata.get_inflight_desc(head)->inflight != 0 ||
+            qdata.get_inflight_region()->last_batch_head != head) {
+            saw_corrupt_inflight = true;
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    guest_writer.join();
+
+    g_log_fn = saved_log_fn;
+    CU_ASSERT(kick_ok);
+    CU_ASSERT(!saw_corrupt_inflight);
+    CU_ASSERT(completed == 50000);
+    validate_inflight_region(qdata, completed);
+
+    virtio_virtq_release(&vq);
+}
+
 int main(void)
 {
     int res = 0;
@@ -872,6 +945,7 @@ int main(void)
     CU_ADD_TEST(suite, broken_queue_test);
     CU_ADD_TEST(suite, inflight_base_test);
     CU_ADD_TEST(suite, inflight_recover_test);
+    CU_ADD_TEST(suite, inflight_used_id_toctou_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
