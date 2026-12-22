@@ -131,7 +131,7 @@ static bool bio_submit(struct virtio_blk_io *bio)
 }
 
 static void handle_inout(struct virtio_blk_dev *dev,
-                         struct virtio_blk_req_hdr *req,
+                         const struct virtio_blk_req_hdr *req,
                          struct virtio_virtq *vq,
                          struct virtio_iov *iov)
 {
@@ -139,6 +139,8 @@ static void handle_inout(struct virtio_blk_dev *dev,
     uint16_t ndatabufs;
     struct vhd_buffer *pdata;
     enum vhd_bdev_io_type io_type;
+
+    VHD_ASSERT(req->type == VIRTIO_BLK_T_IN || req->type == VIRTIO_BLK_T_OUT);
 
     if (req->type == VIRTIO_BLK_T_IN) {
         io_type = VHD_BDEV_READ;
@@ -335,7 +337,7 @@ static void handle_buffers(void *arg, struct virtio_virtq *vq,
 {
     uint8_t status;
     struct virtio_blk_dev *dev = arg;
-    struct virtio_blk_req_hdr *req;
+    struct virtio_blk_req_hdr req;
     le32 type;
 
     /*
@@ -352,14 +354,14 @@ static void handle_buffers(void *arg, struct virtio_virtq *vq,
         return;
     }
 
-    if (!iov->niov_out || iov->iov_out[0].len != sizeof(*req)) {
+    if (!iov->niov_out || iov->iov_out[0].len != sizeof(req)) {
         VHD_LOG_ERROR("Malformed request header");
         abort_request(vq, iov);
         return;
     }
 
-    req = iov->iov_out[0].base;
-    type = req->type;
+    vhd_copy_from_guest(&req, iov->iov_out[0].base, sizeof(req));
+    type = req.type;
 
     if (!dev_supports_req(dev, type)) {
         VHD_LOG_WARN("Unknown or unsupported request type %"PRIu32, type);
@@ -370,7 +372,7 @@ static void handle_buffers(void *arg, struct virtio_virtq *vq,
     switch (type) {
     case VIRTIO_BLK_T_IN:
     case VIRTIO_BLK_T_OUT:
-        handle_inout(dev, req, vq, iov);
+        handle_inout(dev, &req, vq, iov);
         return;         /* async completion */
     case VIRTIO_BLK_T_GET_ID:
         status = handle_getid(dev, iov);
