@@ -667,12 +667,12 @@ void virtq_push(struct virtio_virtq *vq, struct virtio_iov *iov, uint32_t len)
     used->id = priv->used_head;
     used->len = len;
 
-    virtq_inflight_used_update(vq, used->id);
+    virtq_inflight_used_update(vq, priv->used_head);
 
     smp_wmb();                  /* barrier pair [A] */
     vq->used->idx++;
 
-    virtq_inflight_used_commit(vq, used->id);
+    virtq_inflight_used_commit(vq, priv->used_head);
     VHD_OBJ_DEBUG(vq, "head = %d", priv->used_head);
 
     /* use memmap the request was started with rather than the current one */
