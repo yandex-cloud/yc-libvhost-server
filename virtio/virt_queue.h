@@ -113,6 +113,12 @@ void mark_broken(struct virtio_virtq *vq);
 typedef void(*virtq_handle_buffers_cb)(void *arg,
                                        struct virtio_virtq *vq,
                                        struct virtio_iov *iov);
+
+/*
+ * Dequeue a batch of descriptor chains from @vq and pass each to
+ * @handle_buffers_cb. Returns a positive value if the caller must schedule
+ * another pass, 0 if no further pass is needed, or a negative errno on error.
+ */
 int virtq_dequeue_many(struct virtio_virtq *vq,
                        virtq_handle_buffers_cb handle_buffers_cb,
                        void *arg);
