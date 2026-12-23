@@ -41,6 +41,15 @@ static inline void virtq_set_avail_event(struct virtio_virtq *vq,
     le16 *avail_event = virtq_avail_event_ptr(vq);
 
     catomic_set(avail_event, avail_idx);
+
+    if (vq->log && (vq->flags & VHOST_VRING_F_LOG)) {
+        size_t offset = (char *)avail_event - (char *)vq->used;
+
+        /* Make sure avail_event is visible before marking the page dirty. */
+        smp_wmb();
+        vhd_mark_gpa_range_dirty(vq->log, vq->used_gpa_base + offset,
+                                 sizeof(*avail_event));
+    }
 }
 
 static int virtq_dequeue_one(struct virtio_virtq *vq, uint16_t head,
@@ -463,25 +472,9 @@ static int walk_chain(struct virtio_virtq *vq, uint16_t head)
 
 static int virtq_get_num_avail(struct virtio_virtq *vq, uint16_t *num_avail)
 {
-    uint16_t avail, avail2;
-    uint16_t diff;
+    uint16_t avail = catomic_read(&vq->avail->idx);
+    uint16_t diff = avail - vq->last_avail;
 
-    avail = catomic_read(&vq->avail->idx);
-    if (vq->has_event_idx) {
-        smp_mb(); /* avail->idx read followed by avail_event write */
-        while (true) {
-            virtq_set_avail_event(vq, avail);
-            smp_mb(); /* avail_event write followed by avail->idx read */
-            avail2 = catomic_read(&vq->avail->idx);
-            if (avail2 == avail) {
-                break;
-            }
-            smp_mb(); /* avail->idx read followed by avail_event write */
-            avail = avail2;
-        }
-    }
-
-    diff = avail - vq->last_avail;
     if (diff > vq->qsz) {
         VHD_OBJ_ERROR(vq, "num_avail %" PRIu16 " (%" PRIu16 " - %" PRIu16
                       ") exceeds queue size %" PRIu16,
@@ -491,6 +484,31 @@ static int virtq_get_num_avail(struct virtio_virtq *vq, uint16_t *num_avail)
 
     *num_avail = diff;
     return 0;
+}
+
+/*
+ * Re-arm available buffer notifications when EVENT_IDX is negotiated.
+ * Returns 1 if the recheck finds more buffers, 0 if none are available
+ * or EVENT_IDX is disabled, or -EOVERFLOW if avail->idx is out of bounds.
+ */
+static int virtq_enable_notify(struct virtio_virtq *vq)
+{
+    uint16_t num_avail;
+    int res;
+
+    if (!vq->has_event_idx) {
+        return 0;
+    }
+
+    virtq_set_avail_event(vq, vq->last_avail);
+    smp_mb(); /* avail_event write followed by avail->idx read */
+
+    res = virtq_get_num_avail(vq, &num_avail);
+    if (res) {
+        return res;
+    }
+
+    return num_avail ? 1 : 0;
 }
 
 int virtq_dequeue_many(struct virtio_virtq *vq,
@@ -533,7 +551,7 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
 
     if (!num_avail) {
         vq->stat.metrics.dispatch_empty++;
-        return 0;
+        return virtq_enable_notify(vq);
     }
 
     vq->stat.metrics.queue_len_last = num_avail;
@@ -544,8 +562,11 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
     /* Make sure that further desc reads do not pass avail->idx read. */
     smp_rmb();                  /* barrier pair [A] */
 
-    /* TODO: disable extra notifies from this point */
-
+    /*
+     * TODO: Without EVENT_IDX, suppress kicks with VIRTQ_USED_F_NO_NOTIFY
+     * while processing the batch, then re-enable kicks and recheck
+     * avail->idx.
+     */
     for (i = 0; i < num_avail; ++i) {
         /* Grab next descriptor head */
         uint16_t head = vq->avail->ring[vq->last_avail % vq->qsz];
@@ -563,8 +584,7 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
         vq->stat.metrics.request_total++;
     }
 
-    /* TODO: restore notifier mask here */
-    return 0;
+    return virtq_enable_notify(vq);
 
 queue_broken:
     mark_broken(vq);
