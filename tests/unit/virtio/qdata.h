@@ -111,6 +111,16 @@ struct queue_data {
         return &inflight_region->desc[idx];
     }
 
+    uint16_t get_avail_event() const
+    {
+        return *(const le16 *)&used_ring->ring[qsz];
+    }
+
+    void set_avail_event(uint16_t val)
+    {
+        *(le16 *)&used_ring->ring[qsz] = val;
+    }
+
     void attach_virtq(virtio_virtq *vq)
     {
         *vq = (struct virtio_virtq) {

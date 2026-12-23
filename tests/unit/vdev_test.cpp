@@ -21,10 +21,13 @@
 #include "vhost/blockdev.h"
 #include "vhost/server.h"
 
+#include "bio.h"
+#include "catomic.h"
 #include "event.h"
 #include "server_internal.h"
 #include "vdev.h"
 #include "vhost_spec.h"
+#include "virtio/virtio_blk.h"
 #include "virtio/virtio_blk_spec.h"
 #include "virtio/virtio_spec.h"
 
@@ -141,7 +144,8 @@ static void client_set_vring_enable(int sock, uint32_t index, bool enable,
  * Negotiate the features and set up the guest memory. If @memfd_out is given,
  * the guest memory fd is returned there for the caller to fill in and close.
  */
-static void client_setup_device(int sock, int *memfd_out = NULL)
+static void client_setup_device(int sock, int *memfd_out = NULL,
+                                uint64_t extra_features = 0)
 {
     uint64_t features;
     struct vhost_user_mem_desc mem = {};
@@ -150,6 +154,7 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
     client_send(sock, VHOST_USER_GET_FEATURES, NULL, 0);
     features = client_recv_u64(sock, VHOST_USER_GET_FEATURES);
     CU_ASSERT_FATAL(features & (1ull << VHOST_USER_F_PROTOCOL_FEATURES));
+    CU_ASSERT_FATAL((features & extra_features) == extra_features);
 
     client_send(sock, VHOST_USER_GET_PROTOCOL_FEATURES, NULL, 0);
     features = client_recv_u64(sock, VHOST_USER_GET_PROTOCOL_FEATURES);
@@ -160,7 +165,7 @@ static void client_setup_device(int sock, int *memfd_out = NULL)
     client_send(sock, VHOST_USER_SET_PROTOCOL_FEATURES, &features,
                 sizeof(features));
 
-    features = 1ull << VHOST_USER_F_PROTOCOL_FEATURES;
+    features = (1ull << VHOST_USER_F_PROTOCOL_FEATURES) | extra_features;
     client_request(sock, VHOST_USER_SET_FEATURES, features);
 
     memfd = memfd_create("vdev_test_guest_mem", MFD_CLOEXEC);
@@ -777,6 +782,174 @@ static void reconnect_after_drain_test(void)
     stop_test_env_fini(&env, released);
 }
 
+struct blk_reschedule_ctx {
+    struct virtq_avail *avail;
+    uint16_t second_head;
+    unsigned seen;
+    sem_t second_seen;
+};
+
+static struct blk_reschedule_ctx *g_reschedule_ctx;
+
+extern "C" int virtio_blk_handle_request(struct virtio_virtq *vq,
+                                         struct vhd_io *io)
+{
+    struct blk_reschedule_ctx *ctx = g_reschedule_ctx;
+    if (ctx) {
+        if (ctx->seen == 0) {
+            /*
+             * Publish a second request during the first batch without sending
+             * another client kick.  vring_kick() must self-reschedule on
+             * dispatch_requests() > 0.
+             */
+            ctx->avail->ring[1] = ctx->second_head;
+            smp_wmb();
+            catomic_set(&ctx->avail->idx, 2);
+        } else if (ctx->seen == 1) {
+            sem_post(&ctx->second_seen);
+        }
+        ctx->seen++;
+    }
+
+    io->vring = VHD_VRING_FROM_VQ(vq);
+    return vhd_enqueue_request(vhd_get_rq_for_vring(io->vring), io);
+}
+
+/*
+ * Verify that when a guest publishes a new request while vring_kick() is
+ * processing the first batch with VIRTIO_F_RING_EVENT_IDX negotiated,
+ * vring_kick() re-triggers itself via kickfd and completes the second request
+ * without another client kick.
+ */
+static void vring_kick_reschedule_test(void)
+{
+    char tmpdir[] = "/tmp/vhost_vdev_test_XXXXXX";
+    CU_ASSERT_FATAL(mkdtemp(tmpdir) != NULL);
+    std::string socket_path = std::string(tmpdir) + "/vhost.sock";
+
+    struct vhd_bdev_info bdev_info = {};
+    bdev_info.serial = "vdev_test";
+    bdev_info.socket_path = socket_path.c_str();
+    bdev_info.block_size = 4096;
+    bdev_info.num_queues = num_queues;
+    bdev_info.total_blocks = 256;
+
+    sem_t unregistered;
+    sem_init(&unregistered, 0, 0);
+
+    CU_ASSERT_FATAL(vhd_start_vhost_server(vhd_log_stderr) == 0);
+
+    struct vhd_request_queue *rq = vhd_create_request_queue();
+    CU_ASSERT_FATAL(rq != NULL);
+
+    std::thread rq_thread([rq]() {
+        while (vhd_run_queue(rq) == -EAGAIN) {
+            struct vhd_request req;
+            while (vhd_dequeue_request(rq, &req)) {
+                vhd_complete_bio(req.io, VHD_BDEV_SUCCESS);
+            }
+        }
+    });
+
+    struct vhd_vdev *vdev = vhd_register_blockdev(&bdev_info, &rq, 1, NULL);
+    CU_ASSERT_FATAL(vdev != NULL);
+
+    int memfd;
+    int kickfd = -1;
+    int sock = client_connect(socket_path.c_str());
+    client_setup_device(sock, &memfd, 1ull << VIRTIO_F_RING_EVENT_IDX);
+    void *guest_mem = mmap(NULL, guest_mem_size, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, memfd, 0);
+    close(memfd);
+    CU_ASSERT_FATAL(guest_mem != MAP_FAILED);
+    client_setup_vring(sock, 0);
+    client_kick_vring(sock, 0, true, &kickfd);
+
+    uint8_t *mem = (uint8_t *)guest_mem;
+    struct virtq_desc *desc = (struct virtq_desc *)(mem + 0 * page_size);
+    struct virtq_avail *avail = (struct virtq_avail *)(mem + 1 * page_size);
+    struct virtq_used *used = (struct virtq_used *)(mem + 2 * page_size);
+    le16 *avail_event = (le16 *)&used->ring[queue_size];
+
+    /*
+     * Enabling a vring triggers a synthetic kick in vring_sync_to_virtq().
+     * Wait for that empty kick to arm avail_event before publishing request 0,
+     * so our single client kick below cannot race with it.
+     */
+    catomic_set(avail_event, 0xffff);
+    client_set_vring_enable(sock, 0, true, true);
+    for (int i = 0; i < 5000 && catomic_read(avail_event) != 0; i++) {
+        usleep(1000);
+    }
+    CU_ASSERT_FATAL(catomic_read(avail_event) == 0);
+
+    /* Use pages 3..5 (vring 1 is not started) for request headers/data/status */
+    struct virtio_blk_req_hdr *hdr0 = (struct virtio_blk_req_hdr *)(mem + 0x3000);
+    struct virtio_blk_req_hdr *hdr1 = (struct virtio_blk_req_hdr *)(mem + 0x3200);
+    uint8_t *status0 = mem + 0x3100;
+    uint8_t *status1 = mem + 0x3300;
+
+    hdr0->type = VIRTIO_BLK_T_OUT;
+    hdr0->sector = 0;
+    *status0 = 0xff;
+    desc[0] = { 0x3000, sizeof(*hdr0), VIRTQ_DESC_F_NEXT, 1 };
+    desc[1] = { 0x4000, 4096, VIRTQ_DESC_F_NEXT, 2 };
+    desc[2] = { 0x3100, 1, VIRTQ_DESC_F_WRITE, 0 };
+
+    hdr1->type = VIRTIO_BLK_T_OUT;
+    hdr1->sector = 8;
+    *status1 = 0xff;
+    desc[3] = { 0x3200, sizeof(*hdr1), VIRTQ_DESC_F_NEXT, 4 };
+    desc[4] = { 0x5000, 4096, VIRTQ_DESC_F_NEXT, 5 };
+    desc[5] = { 0x3300, 1, VIRTQ_DESC_F_WRITE, 0 };
+
+    struct blk_reschedule_ctx ctx = {};
+    ctx.avail = avail;
+    ctx.second_head = 3;
+    sem_init(&ctx.second_seen, 0, 0);
+    g_reschedule_ctx = &ctx;
+
+    /* Publish only request 0 and send a single kick */
+    avail->ring[0] = 0;
+    smp_wmb();
+    catomic_set(&avail->idx, 1);
+    CU_ASSERT_FATAL(eventfd_write(kickfd, 1) == 0);
+
+    bool saw_second = sem_wait_timeout(&ctx.second_seen, 5);
+    CU_ASSERT(saw_second);
+
+    /* Wait for both completions to land in the used ring */
+    for (int i = 0; i < 5000 && catomic_read(&used->idx) < 2; i++) {
+        usleep(1000);
+    }
+    CU_ASSERT(catomic_read(&used->idx) == 2);
+    CU_ASSERT(*status0 == VIRTIO_BLK_S_OK);
+    CU_ASSERT(*status1 == VIRTIO_BLK_S_OK);
+    CU_ASSERT(catomic_read((le16 *)&used->ring[queue_size]) == 2);
+
+    g_reschedule_ctx = NULL;
+    sem_destroy(&ctx.second_seen);
+
+    vhd_unregister_blockdev(vdev, unregister_complete, &unregistered);
+    bool released = sem_wait_timeout(&unregistered, 5);
+    CU_ASSERT(released);
+
+    vhd_stop_queue(rq);
+    rq_thread.join();
+
+    if (released) {
+        vhd_release_request_queue(rq);
+        vhd_stop_vhost_server();
+    }
+
+    munmap(guest_mem, guest_mem_size);
+    close(kickfd);
+    close(sock);
+    unlink(socket_path.c_str());
+    rmdir(tmpdir);
+    sem_destroy(&unregistered);
+}
+
 int main(void)
 {
     int res = 0;
@@ -796,6 +969,7 @@ int main(void)
     CU_ADD_TEST(suite, get_vring_base_vs_disconnect_test);
     CU_ADD_TEST(suite, failed_start_vs_disconnect_test);
     CU_ADD_TEST(suite, reconnect_after_drain_test);
+    CU_ADD_TEST(suite, vring_kick_reschedule_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
