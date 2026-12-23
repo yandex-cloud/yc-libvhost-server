@@ -18,6 +18,7 @@
 
 #include "memmap.h"
 #include "logging.h"
+#include "../test_memlog.h"
 #include "../test_utils.h"
 
 using namespace virtio_test;
@@ -957,6 +958,233 @@ static void inflight_used_id_toctou_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void event_idx_avail_event_test(void)
+{
+    int res;
+    queue_data qdata;
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+
+    /* Empty kick must still arm avail_event to last_avail */
+    qdata.set_avail_event(0xffff);
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            CU_ASSERT(0 && "should never be called");
+        }
+    );
+    CU_ASSERT(res == 0);
+    CU_ASSERT(qdata.get_avail_event() == 0);
+
+    /* Normal batch updates avail_event to the new last_avail */
+    desc_chain chain = desc_chain::with_buffers({
+        {0x00001000, 0x1000},
+    });
+    uint16_t head0 = qdata.build_descriptor_chain(chain.buffers);
+    uint16_t head1 = qdata.build_descriptor_chain(chain.buffers);
+    qdata.publish_avail(head0);
+    qdata.publish_avail(head1);
+
+    int handled = 0;
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            qdata.commit_buffers(&vq, iov, 0);
+            ++handled;
+        }
+    );
+    CU_ASSERT(res == 0);
+    CU_ASSERT(handled == 2);
+    CU_ASSERT(qdata.get_avail_event() == 2);
+
+    virtio_virtq_release(&vq);
+}
+
+static void event_idx_reschedule_test(void)
+{
+    int res;
+    queue_data qdata;
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+
+    desc_chain chain = desc_chain::with_buffers({
+        {0x00001000, 0x1000},
+    });
+    uint16_t head0 = qdata.build_descriptor_chain(chain.buffers);
+    uint16_t head1 = qdata.build_descriptor_chain(chain.buffers);
+    qdata.publish_avail(head0);
+
+    /*
+     * Publish a second request while the first batch is being dequeued.
+     * virtq_dequeue_many() must re-arm avail_event to the end of the first
+     * batch and return > 0 so the caller reschedules processing.
+     */
+    int handled = 0;
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            if (handled == 0) {
+                qdata.publish_avail(head1);
+            }
+            qdata.commit_buffers(&vq, iov, 0);
+            ++handled;
+        }
+    );
+    CU_ASSERT(res > 0);
+    CU_ASSERT(handled == 1);
+    CU_ASSERT(qdata.get_avail_event() == 1);
+
+    /* Second pass drains the newly published request and returns 0 */
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            qdata.commit_buffers(&vq, iov, 0);
+            ++handled;
+        }
+    );
+    CU_ASSERT(res == 0);
+    CU_ASSERT(handled == 2);
+    CU_ASSERT(qdata.get_avail_event() == 2);
+
+    virtio_virtq_release(&vq);
+}
+
+static void event_idx_overflow_test(void)
+{
+    int res;
+    queue_data qdata;
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+
+    /* Initial out-of-bounds avail->idx fails without modifying avail_event */
+    qdata.set_avail_event(0x1234);
+    qdata.avail_ring->idx = vq.qsz + 1;
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            CU_ASSERT(0 && "should never be called");
+        }
+    );
+    CU_ASSERT(res == -EOVERFLOW);
+    CU_ASSERT(qdata.get_avail_event() == 0x1234);
+
+    /* Concurrent out-of-bounds avail->idx update during dequeue fails too */
+    qdata.avail_ring->idx = 0;
+    desc_chain chain = desc_chain::with_buffers({
+        {0x00001000, 0x1000},
+    });
+    uint16_t head = qdata.build_descriptor_chain(chain.buffers);
+    qdata.publish_avail(head);
+
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            qdata.avail_ring->idx = vq.last_avail + vq.qsz + 2;
+            qdata.commit_buffers(&vq, iov, 0);
+        }
+    );
+    CU_ASSERT(res == -EOVERFLOW);
+
+    virtio_virtq_release(&vq);
+}
+
+static void event_idx_avail_event_log_sync_test(void)
+{
+    int res;
+    queue_data qdata(16);
+    test_memlog memlog(sizeof(uint64_t));
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+    vq.flags = VHOST_VRING_F_LOG;
+    vq.used_gpa_base = log_page_size;
+    vq.log = memlog.log;
+
+    size_t avail_event_page =
+        (vq.used_gpa_base + offsetof(struct virtq_used, ring) +
+         vq.qsz * sizeof(struct virtq_used_elem)) /
+        log_page_size;
+    CU_ASSERT_FATAL(avail_event_page == 1);
+
+    desc_chain chain = desc_chain::with_buffers({
+        {0x00001000, 0x1000},
+    });
+    uint16_t head = qdata.build_descriptor_chain(chain.buffers);
+    qdata.publish_avail(head);
+
+    /*
+     * Complete the request synchronously, then simulate a migration round
+     * clearing the dirty bitmap and copying the page before virtq_dequeue_many()
+     * writes the final avail_event.  The page must be marked dirty again.
+     */
+    uint16_t copied_avail_event = 0xffff;
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            qdata.commit_buffers(&vq, iov, 0);
+            CU_ASSERT(memlog.bit_is_set(avail_event_page));
+            memlog.clear();
+            copied_avail_event = qdata.get_avail_event();
+        }
+    );
+    CU_ASSERT(res == 0);
+    CU_ASSERT(copied_avail_event == 0);
+    CU_ASSERT(qdata.get_avail_event() == 1);
+    CU_ASSERT(memlog.bit_is_set(avail_event_page));
+
+    virtio_virtq_release(&vq);
+}
+
+static void event_idx_avail_event_log_empty_kick_test(void)
+{
+    int res;
+    queue_data qdata(1024);
+    test_memlog memlog(sizeof(uint64_t));
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+    vq.flags = VHOST_VRING_F_LOG;
+    vq.log = memlog.log;
+
+    /*
+     * Place avail_event four bytes before a page boundary. Logging a full
+     * used ring element would also mark the next page dirty.
+     */
+    const size_t avail_event_gpa = 3 * log_page_size - 4;
+    vq.used_gpa_base = avail_event_gpa - offsetof(struct virtq_used, ring) -
+                       vq.qsz * sizeof(struct virtq_used_elem);
+
+    size_t used_hdr_page = vq.used_gpa_base / log_page_size;
+    size_t avail_event_page = avail_event_gpa / log_page_size;
+    CU_ASSERT(avail_event_page > used_hdr_page);
+    CU_ASSERT_FATAL(avail_event_page + 1 < memlog.size * 8);
+
+    qdata.set_avail_event(0xffff);
+    memlog.clear();
+
+    res = qdata.kick_virtq(&vq,
+        [&](virtio_iov *iov)
+        {
+            CU_ASSERT(0 && "should never be called");
+        }
+    );
+    CU_ASSERT(res == 0);
+    CU_ASSERT(qdata.get_avail_event() == 0);
+    CU_ASSERT(!memlog.bit_is_set(used_hdr_page));
+    CU_ASSERT(memlog.bit_is_set(avail_event_page));
+    CU_ASSERT(!memlog.bit_is_set(avail_event_page + 1));
+
+    virtio_virtq_release(&vq);
+}
+
 int main(void)
 {
     int res = 0;
@@ -989,6 +1217,11 @@ int main(void)
     CU_ADD_TEST(suite, inflight_base_test);
     CU_ADD_TEST(suite, inflight_recover_test);
     CU_ADD_TEST(suite, inflight_used_id_toctou_test);
+    CU_ADD_TEST(suite, event_idx_avail_event_test);
+    CU_ADD_TEST(suite, event_idx_reschedule_test);
+    CU_ADD_TEST(suite, event_idx_overflow_test);
+    CU_ADD_TEST(suite, event_idx_avail_event_log_sync_test);
+    CU_ADD_TEST(suite, event_idx_avail_event_log_empty_kick_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
