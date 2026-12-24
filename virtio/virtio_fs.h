@@ -35,7 +35,7 @@ int virtio_fs_init_dev(
     struct vhd_fsdev_info *fsdev);
 
 /**
- * Dispatch requests from device virtq
+ * Dispatch requests from @vq and return the result of virtq_dequeue_many().
  */
 int virtio_fs_dispatch_requests(struct virtio_fs_dev *dev,
                                 struct virtio_virtq *vq);

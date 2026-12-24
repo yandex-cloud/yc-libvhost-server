@@ -76,7 +76,7 @@ void virtio_blk_init_dev(
 void virtio_blk_destroy_dev(struct virtio_blk_dev *dev);
 
 /**
- * Dispatch requests from device virtq
+ * Dispatch requests from @vq and return the result of virtq_dequeue_many().
  */
 int virtio_blk_dispatch_requests(struct virtio_blk_dev *dev,
                                  struct virtio_virtq *vq);
