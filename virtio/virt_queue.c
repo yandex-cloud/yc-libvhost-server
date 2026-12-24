@@ -29,10 +29,18 @@ static inline uint16_t virtq_get_used_event(struct virtio_virtq *vq)
     return vq->avail->ring[vq->qsz];
 }
 
+static inline le16 *virtq_avail_event_ptr(struct virtio_virtq *vq)
+{
+    /* The 16-bit event field follows the last used ring element. */
+    return (le16 *)&vq->used->ring[vq->qsz];
+}
+
 static inline void virtq_set_avail_event(struct virtio_virtq *vq,
                                          uint16_t avail_idx)
 {
-    *(le16 *)&vq->used->ring[vq->qsz] = avail_idx;
+    le16 *avail_event = virtq_avail_event_ptr(vq);
+
+    *avail_event = avail_idx;
 }
 
 static int virtq_dequeue_one(struct virtio_virtq *vq, uint16_t head,
