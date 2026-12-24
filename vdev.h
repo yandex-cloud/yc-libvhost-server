@@ -27,7 +27,14 @@ struct vhd_vdev_type {
     int (*set_features)(struct vhd_vdev *vdev, uint64_t features);
     size_t (*get_config)(struct vhd_vdev *vdev, void *cfgbuf,
                          size_t bufsize, size_t offset);
+
+    /*
+     * Dispatch a batch of requests. Return 0 to wait for the next kick,
+     * a positive value to schedule another pass through the event loop,
+     * or a negative errno to suspend the vring.
+     */
     int (*dispatch_requests)(struct vhd_vdev *vdev, struct vhd_vring *vring);
+
     void (*free)(struct vhd_vdev *vdev);
 };
 

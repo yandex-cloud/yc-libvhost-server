@@ -146,6 +146,9 @@ static int vring_kick(void *opaque)
         VHD_OBJ_ERROR(vring, "dispatch_requests: %s, suspending vring",
                       strerror(-ret));
         vhd_detach_io_handler(vring->kick_handler);
+    } else if (ret > 0) {
+        /* Let other vrings and bottom halves run before the next batch. */
+        vhd_set_eventfd(vring->kickfd);
     }
 
     return 0;
