@@ -40,7 +40,7 @@ static inline void virtq_set_avail_event(struct virtio_virtq *vq,
 {
     le16 *avail_event = virtq_avail_event_ptr(vq);
 
-    *avail_event = avail_idx;
+    catomic_set(avail_event, avail_idx);
 }
 
 static int virtq_dequeue_one(struct virtio_virtq *vq, uint16_t head,
@@ -494,13 +494,13 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
 
     vq->stat.metrics.dispatch_total++;
 
-    avail = vq->avail->idx;
+    avail = catomic_read(&vq->avail->idx);
     if (vq->has_event_idx) {
         smp_mb(); /* avail->idx read followed by avail_event write */
         while (true) {
             virtq_set_avail_event(vq, avail);
             smp_mb(); /* avail_event write followed by avail->idx read */
-            avail2 = vq->avail->idx;
+            avail2 = catomic_read(&vq->avail->idx);
             if (avail2 == avail) {
                 break;
             }
