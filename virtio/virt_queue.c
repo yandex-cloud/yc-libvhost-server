@@ -461,6 +461,38 @@ static int walk_chain(struct virtio_virtq *vq, uint16_t head)
     return chain_len;
 }
 
+static int virtq_get_num_avail(struct virtio_virtq *vq, uint16_t *num_avail)
+{
+    uint16_t avail, avail2;
+    uint16_t diff;
+
+    avail = catomic_read(&vq->avail->idx);
+    if (vq->has_event_idx) {
+        smp_mb(); /* avail->idx read followed by avail_event write */
+        while (true) {
+            virtq_set_avail_event(vq, avail);
+            smp_mb(); /* avail_event write followed by avail->idx read */
+            avail2 = catomic_read(&vq->avail->idx);
+            if (avail2 == avail) {
+                break;
+            }
+            smp_mb(); /* avail->idx read followed by avail_event write */
+            avail = avail2;
+        }
+    }
+
+    diff = avail - vq->last_avail;
+    if (diff > vq->qsz) {
+        VHD_OBJ_ERROR(vq, "num_avail %" PRIu16 " (%" PRIu16 " - %" PRIu16
+                      ") exceeds queue size %" PRIu16,
+                      diff, avail, vq->last_avail, vq->qsz);
+        return -EOVERFLOW;
+    }
+
+    *num_avail = diff;
+    return 0;
+}
+
 int virtq_dequeue_many(struct virtio_virtq *vq,
                        virtq_handle_buffers_cb handle_buffers_cb,
                        void *arg)
@@ -468,7 +500,6 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
     int res;
     uint16_t i;
     uint16_t num_avail;
-    uint16_t avail, avail2;
     time_t now;
 
     if (virtq_is_broken(vq)) {
@@ -495,26 +526,9 @@ int virtq_dequeue_many(struct virtio_virtq *vq,
 
     vq->stat.metrics.dispatch_total++;
 
-    avail = catomic_read(&vq->avail->idx);
-    if (vq->has_event_idx) {
-        smp_mb(); /* avail->idx read followed by avail_event write */
-        while (true) {
-            virtq_set_avail_event(vq, avail);
-            smp_mb(); /* avail_event write followed by avail->idx read */
-            avail2 = catomic_read(&vq->avail->idx);
-            if (avail2 == avail) {
-                break;
-            }
-            smp_mb(); /* avail->idx read followed by avail_event write */
-            avail = avail2;
-        }
-    }
-
-    num_avail = avail - vq->last_avail;
-    if (num_avail > vq->qsz) {
-        VHD_OBJ_ERROR(vq, "num_avail %u (%u - %u) exceeds queue size %u",
-                      num_avail, avail, vq->last_avail, vq->qsz);
-        return -EOVERFLOW;
+    res = virtq_get_num_avail(vq, &num_avail);
+    if (res) {
+        return res;
     }
 
     if (!num_avail) {
