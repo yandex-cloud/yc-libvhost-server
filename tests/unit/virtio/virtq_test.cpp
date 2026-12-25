@@ -1185,6 +1185,43 @@ static void event_idx_avail_event_log_empty_kick_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void inflight_reconnect_bad_batch_size_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    /* Simulate disconnect before completion. */
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    /* Guest corrupts used->idx so batch_size > 1 on reconnect. */
+    struct inflight_split_region *ireg = qdata.get_inflight_region();
+    uint16_t orig_used_idx = ireg->used_idx;
+    qdata.used_ring->idx = orig_used_idx + 2;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+    CU_ASSERT(ireg->used_idx == orig_used_idx);
+    CU_ASSERT(qdata.get_inflight_desc(head)->inflight == 1);
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
 int main(void)
 {
     int res = 0;
@@ -1222,6 +1259,7 @@ int main(void)
     CU_ADD_TEST(suite, event_idx_overflow_test);
     CU_ADD_TEST(suite, event_idx_avail_event_log_sync_test);
     CU_ADD_TEST(suite, event_idx_avail_event_log_empty_kick_test);
+    CU_ADD_TEST(suite, inflight_reconnect_bad_batch_size_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
