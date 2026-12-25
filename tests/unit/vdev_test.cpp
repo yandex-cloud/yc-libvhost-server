@@ -13,6 +13,7 @@
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 
+#include <atomic>
 #include <string>
 #include <thread>
 
@@ -950,6 +951,101 @@ static void vring_kick_reschedule_test(void)
     sem_destroy(&unregistered);
 }
 
+static std::atomic<bool> saw_set_features_log;
+
+__attribute__((format(printf, 2, 3)))
+static void capture_set_features_log(enum LogLevel level, const char *fmt, ...)
+{
+    char buf[512];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    if (strstr(buf, "SET_FEATURES: features") != NULL) {
+        saw_set_features_log.store(true);
+    }
+
+    vhd_log_stderr(level, "%s", buf);
+}
+
+/*
+ * Truncated SET_FEATURES, GET_INFLIGHT_FD, and SET_INFLIGHT_FD payloads must
+ * be rejected before reading any payload fields (avoiding uninitialized stack
+ * reads and logging garbage feature bits).
+ */
+static void truncated_payload_test(void)
+{
+    char tmpdir[] = "/tmp/vhost_vdev_test_XXXXXX";
+    CU_ASSERT_FATAL(mkdtemp(tmpdir) != NULL);
+    std::string socket_path = std::string(tmpdir) + "/vhost.sock";
+
+    struct vhd_bdev_info bdev_info = {};
+    bdev_info.serial = "vdev_test";
+    bdev_info.socket_path = socket_path.c_str();
+    bdev_info.block_size = 4096;
+    bdev_info.num_queues = num_queues;
+    bdev_info.total_blocks = 256;
+
+    sem_t unregistered;
+    sem_init(&unregistered, 0, 0);
+    saw_set_features_log.store(false);
+
+    CU_ASSERT_FATAL(vhd_start_vhost_server(capture_set_features_log) == 0);
+
+    struct vhd_request_queue *rq = vhd_create_request_queue();
+    CU_ASSERT_FATAL(rq != NULL);
+
+    std::thread rq_thread([rq]() {
+        while (vhd_run_queue(rq) == -EAGAIN) {
+            ;
+        }
+    });
+
+    struct vhd_vdev *vdev = vhd_register_blockdev(&bdev_info, &rq, 1, NULL);
+    CU_ASSERT_FATAL(vdev != NULL);
+
+    /* 1. Truncated SET_FEATURES */
+    char byte;
+    int sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_SET_FEATURES, NULL, 0);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+    CU_ASSERT(!saw_set_features_log.load());
+
+    /* 2. Truncated GET_INFLIGHT_FD */
+    sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_GET_INFLIGHT_FD, NULL, 0);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+
+    /* 3. Truncated SET_INFLIGHT_FD (with expected 1 fd) */
+    int fd = memfd_create("vdev_test_inflight", MFD_CLOEXEC);
+    CU_ASSERT_FATAL(fd >= 0);
+    sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_SET_INFLIGHT_FD, NULL, 0, fd);
+    close(fd);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+
+    vhd_unregister_blockdev(vdev, unregister_complete, &unregistered);
+    bool released = sem_wait_timeout(&unregistered, 5);
+    CU_ASSERT(released);
+
+    vhd_stop_queue(rq);
+    rq_thread.join();
+
+    if (released) {
+        vhd_release_request_queue(rq);
+        vhd_stop_vhost_server();
+    }
+
+    unlink(socket_path.c_str());
+    rmdir(tmpdir);
+    sem_destroy(&unregistered);
+}
+
 int main(void)
 {
     int res = 0;
@@ -970,6 +1066,7 @@ int main(void)
     CU_ADD_TEST(suite, failed_start_vs_disconnect_test);
     CU_ADD_TEST(suite, reconnect_after_drain_test);
     CU_ADD_TEST(suite, vring_kick_reschedule_test);
+    CU_ADD_TEST(suite, truncated_payload_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
