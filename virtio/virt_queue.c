@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-#include <alloca.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <inttypes.h>
@@ -207,6 +206,8 @@ static void virtq_inflight_used_commit(struct virtio_virtq *vq,
  */
 static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 {
+    uint16_t desc_num;
+    uint16_t used_idx;
     uint16_t batch_size;
     uint16_t idx;
 
@@ -215,29 +216,56 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
         return;
     }
 
+    desc_num = vq->inflight_region->desc_num;
+    if (desc_num < vq->qsz || desc_num > vq->inflight_desc_num) {
+        VHD_OBJ_ERROR(vq,
+                      "invalid inflight desc_num %u (queue size %u, "
+                      "mapped capacity %u)",
+                      desc_num, vq->qsz, vq->inflight_desc_num);
+        mark_broken(vq);
+        return;
+    }
+
+    vq->inflight_desc_num = desc_num;
+
     /* Initialize the global req counter for the inflight descriptors. */
-    for (idx = 0; idx < vq->inflight_region->desc_num; idx++) {
+    for (idx = 0; idx < desc_num; idx++) {
         if (vq->inflight_region->desc[idx].counter > vq->req_cnt) {
             vq->req_cnt = vq->inflight_region->desc[idx].counter;
         }
     }
+
+    used_idx = catomic_read(&vq->used->idx);
 
     /* fresh inflight region (not a reconnect) */
     if (!vq->req_cnt) {
         goto out;
     }
 
-    batch_size = catomic_read(&vq->used->idx) - vq->inflight_region->used_idx;
+    batch_size = used_idx - vq->inflight_region->used_idx;
     if (!batch_size) {
         /* Last batch was sent successfully. Nothing to update. */
         goto out;
     }
 
     /* we don't do batching for now */
-    VHD_ASSERT(batch_size == 1);
+    if (batch_size > 1) {
+        VHD_OBJ_ERROR(vq,
+                      "unexpected inflight batch size %u (used_idx %u, "
+                      "inflight used_idx %u)",
+                      batch_size, used_idx, vq->inflight_region->used_idx);
+        mark_broken(vq);
+        return;
+    }
 
     idx = vq->inflight_region->last_batch_head;
     while (batch_size) {
+        if (idx >= desc_num) {
+            VHD_OBJ_ERROR(vq, "inflight desc idx %u past desc_num %u",
+                          idx, desc_num);
+            mark_broken(vq);
+            return;
+        }
         vq->inflight_region->desc[idx].inflight = 0;
         idx = vq->inflight_region->desc[idx].next;
         batch_size--;
@@ -245,7 +273,7 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 
 out:
     vq->req_cnt++;
-    vq->inflight_region->used_idx = catomic_read(&vq->used->idx);
+    vq->inflight_region->used_idx = used_idx;
 }
 
 static void virtio_virtq_reset_stat(struct virtio_virtq *vq)
@@ -314,9 +342,13 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         return 0;
     }
 
-    desc_num = vq->inflight_region->desc_num;
+    desc_num = vq->inflight_desc_num;
+    if (!desc_num) {
+        return 0;
+    }
+
     cnt = 0;
-    resubmit_array = alloca(sizeof(*resubmit_array) * desc_num);
+    resubmit_array = vhd_calloc(desc_num, sizeof(*resubmit_array));
     for (i = 0; i < desc_num; i++) {
         if (vq->inflight_region->desc[i].inflight) {
             resubmit_array[cnt].counter = vq->inflight_region->desc[i].counter;
@@ -334,7 +366,8 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         if (head >= vq->qsz) {
             VHD_OBJ_ERROR(vq, "resubmit desc %u: head %u past queue size %u",
                           i, head, vq->qsz);
-            return -ERANGE;
+            res = -ERANGE;
+            break;
         }
 
         res = virtq_dequeue_one(vq, head, handle_buffers_cb, arg, true);
@@ -343,6 +376,7 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         }
     }
 
+    vhd_free(resubmit_array);
     return res;
 }
 
@@ -675,7 +709,7 @@ static bool virtq_need_notify(struct virtio_virtq *vq,
          * From The Device) and check for used packets in the transmit path
          * of following packets.
          */
-        return !(vq->avail->flags & VIRTQ_AVAIL_F_NO_INTERRUPT);
+        return !(catomic_read(&vq->avail->flags) & VIRTQ_AVAIL_F_NO_INTERRUPT);
     }
 
     /*

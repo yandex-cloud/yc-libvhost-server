@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/eventfd.h>
@@ -1185,6 +1186,210 @@ static void event_idx_avail_event_log_empty_kick_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void inflight_reconnect_bad_batch_size_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    /* Simulate disconnect before completion. */
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    /* Guest corrupts used->idx so batch_size > 1 on reconnect. */
+    struct inflight_split_region *ireg = qdata.get_inflight_region();
+    uint16_t orig_used_idx = ireg->used_idx;
+    qdata.used_ring->idx = orig_used_idx + 2;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+    CU_ASSERT(ireg->used_idx == orig_used_idx);
+    CU_ASSERT(qdata.get_inflight_desc(head)->inflight == 1);
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
+static void inflight_reconnect_oob_last_batch_head_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    struct inflight_split_region *ireg = qdata.get_inflight_region();
+    uint16_t orig_used_idx = ireg->used_idx;
+    qdata.used_ring->idx = orig_used_idx + 1;
+    ireg->last_batch_head = ireg->desc_num;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+    CU_ASSERT(ireg->used_idx == orig_used_idx);
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
+static void inflight_reconnect_small_desc_num_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+
+    qdata.get_inflight_region()->desc_num = qdata.qsz - 1;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
+static void inflight_reconnect_large_desc_num_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+
+    /* Header declares more descriptors than the mapped per-queue capacity. */
+    qdata.get_inflight_region()->desc_num = qdata.inflight_desc_num + 1;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
+static void inflight_overprovisioned_region_test(void)
+{
+    int res;
+    /* Inflight region allocated for 1024 descriptors, active queue size 256. */
+    queue_data qdata(256, 1024);
+    virtio_virtq vq;
+    std::deque<virtio_iov *> iovs;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(!virtq_is_broken(&vq));
+
+    uint16_t head0 = qdata.build_descriptor_chain({{0x00001000, 0x1000}});
+    uint16_t head1 = qdata.build_descriptor_chain({{0x00002000, 0x1000}});
+    qdata.publish_avail(head0);
+    qdata.publish_avail(head1);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iovs.push_back(got); });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iovs.size() == 2);
+
+    /* Commit the first request, leave the second inflight across reconnect. */
+    qdata.commit_buffers(&vq, iovs.front(), 0);
+    iovs.pop_front();
+
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iovs.front());
+    iovs.clear();
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(!virtq_is_broken(&vq));
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iovs.push_back(got); });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iovs.size() == 1);
+    if (!iovs.empty()) {
+        CU_ASSERT(virtio_iov_get_head(iovs.front()) == head1);
+        qdata.commit_buffers(&vq, iovs.front(), 0);
+    }
+
+    validate_inflight_region(qdata, 2);
+    virtio_virtq_release(&vq);
+}
+
+static void inflight_resubmit_large_desc_num_test(void)
+{
+    int res;
+    /* 32768 * sizeof(inflight_resubmit) = 512 KiB, larger than the 256 KiB
+     * thread stack below, so alloca() overflows the stack. */
+    queue_data qdata(32768);
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    qdata.attach_virtq(&vq);
+
+    struct resubmit_ctx {
+        queue_data *qdata;
+        virtio_virtq *vq;
+        virtio_iov *iov;
+        int res;
+    } ctx = { &qdata, &vq, nullptr, -1 };
+
+    pthread_attr_t attr;
+    pthread_t thread;
+    CU_ASSERT_FATAL(pthread_attr_init(&attr) == 0);
+    CU_ASSERT_FATAL(pthread_attr_setstacksize(&attr, 256 * 1024) == 0);
+    CU_ASSERT_FATAL(pthread_create(&thread, &attr, [](void *arg) -> void * {
+        auto *c = (struct resubmit_ctx *)arg;
+        c->res = c->qdata->kick_virtq(c->vq, [&](virtio_iov *got) {
+            c->iov = got;
+        });
+        return NULL;
+    }, &ctx) == 0);
+    CU_ASSERT_FATAL(pthread_join(thread, NULL) == 0);
+    pthread_attr_destroy(&attr);
+
+    CU_ASSERT(ctx.res == 0);
+    CU_ASSERT(ctx.iov != nullptr);
+    if (ctx.iov) {
+        CU_ASSERT(virtio_iov_get_head(ctx.iov) == head);
+        qdata.commit_buffers(&vq, ctx.iov, 0);
+    }
+
+    virtio_virtq_release(&vq);
+}
+
 int main(void)
 {
     int res = 0;
@@ -1222,6 +1427,12 @@ int main(void)
     CU_ADD_TEST(suite, event_idx_overflow_test);
     CU_ADD_TEST(suite, event_idx_avail_event_log_sync_test);
     CU_ADD_TEST(suite, event_idx_avail_event_log_empty_kick_test);
+    CU_ADD_TEST(suite, inflight_reconnect_bad_batch_size_test);
+    CU_ADD_TEST(suite, inflight_reconnect_oob_last_batch_head_test);
+    CU_ADD_TEST(suite, inflight_reconnect_small_desc_num_test);
+    CU_ADD_TEST(suite, inflight_reconnect_large_desc_num_test);
+    CU_ADD_TEST(suite, inflight_overprovisioned_region_test);
+    CU_ADD_TEST(suite, inflight_resubmit_large_desc_num_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();

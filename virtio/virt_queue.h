@@ -82,6 +82,7 @@ struct virtio_virtq {
     /* inflight information */
     uint64_t req_cnt;
     struct inflight_split_region *inflight_region;
+    uint16_t inflight_desc_num;
     bool inflight_check;
 
     /*

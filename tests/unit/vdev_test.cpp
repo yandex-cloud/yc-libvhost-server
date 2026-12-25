@@ -13,6 +13,7 @@
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 
+#include <atomic>
 #include <string>
 #include <thread>
 
@@ -138,6 +139,52 @@ static void client_set_vring_enable(int sock, uint32_t index, bool enable,
         CU_ASSERT_FATAL(client_recv_u64(sock,
                                         VHOST_USER_SET_VRING_ENABLE) == 0);
     }
+}
+
+static struct vhost_user_inflight_desc client_get_inflight_fd(
+    int sock, uint16_t nqueues, uint16_t qsize)
+{
+    struct vhost_user_inflight_desc req = {};
+    struct {
+        struct vhost_user_msg_hdr hdr;
+        struct vhost_user_inflight_desc desc;
+    } __attribute__((packed)) reply = {};
+    struct iovec iov = {
+        .iov_base = &reply,
+        .iov_len = sizeof(reply),
+    };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr cmsg_align;
+    } control = {};
+    struct msghdr msgh = {};
+    struct cmsghdr *cmsg;
+    int fd = -1;
+
+    req.num_queues = nqueues;
+    req.queue_size = qsize;
+    client_send(sock, VHOST_USER_GET_INFLIGHT_FD, &req, sizeof(req));
+
+    msgh.msg_iov = &iov;
+    msgh.msg_iovlen = 1;
+    msgh.msg_control = &control;
+    msgh.msg_controllen = sizeof(control.buf);
+
+    CU_ASSERT_FATAL(recvmsg(sock, &msgh, MSG_WAITALL) ==
+                    (ssize_t)sizeof(reply));
+    CU_ASSERT_FATAL(reply.hdr.req == VHOST_USER_GET_INFLIGHT_FD);
+    CU_ASSERT_FATAL(reply.hdr.size == sizeof(reply.desc));
+
+    for (cmsg = CMSG_FIRSTHDR(&msgh); cmsg; cmsg = CMSG_NXTHDR(&msgh, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+            break;
+        }
+    }
+    CU_ASSERT_FATAL(fd >= 0);
+    close(fd);
+
+    return reply.desc;
 }
 
 /*
@@ -950,6 +997,240 @@ static void vring_kick_reschedule_test(void)
     sem_destroy(&unregistered);
 }
 
+static std::atomic<bool> saw_set_features_log;
+
+__attribute__((format(printf, 2, 3)))
+static void capture_set_features_log(enum LogLevel level, const char *fmt, ...)
+{
+    char buf[512];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    if (strstr(buf, "SET_FEATURES: features") != NULL) {
+        saw_set_features_log.store(true);
+    }
+
+    vhd_log_stderr(level, "%s", buf);
+}
+
+/*
+ * Truncated SET_FEATURES, GET_INFLIGHT_FD, and SET_INFLIGHT_FD payloads must
+ * be rejected before reading any payload fields (avoiding uninitialized stack
+ * reads and logging garbage feature bits).
+ */
+static void truncated_payload_test(void)
+{
+    char tmpdir[] = "/tmp/vhost_vdev_test_XXXXXX";
+    CU_ASSERT_FATAL(mkdtemp(tmpdir) != NULL);
+    std::string socket_path = std::string(tmpdir) + "/vhost.sock";
+
+    struct vhd_bdev_info bdev_info = {};
+    bdev_info.serial = "vdev_test";
+    bdev_info.socket_path = socket_path.c_str();
+    bdev_info.block_size = 4096;
+    bdev_info.num_queues = num_queues;
+    bdev_info.total_blocks = 256;
+
+    sem_t unregistered;
+    sem_init(&unregistered, 0, 0);
+    saw_set_features_log.store(false);
+
+    CU_ASSERT_FATAL(vhd_start_vhost_server(capture_set_features_log) == 0);
+
+    struct vhd_request_queue *rq = vhd_create_request_queue();
+    CU_ASSERT_FATAL(rq != NULL);
+
+    std::thread rq_thread([rq]() {
+        while (vhd_run_queue(rq) == -EAGAIN) {
+            ;
+        }
+    });
+
+    struct vhd_vdev *vdev = vhd_register_blockdev(&bdev_info, &rq, 1, NULL);
+    CU_ASSERT_FATAL(vdev != NULL);
+
+    /* 1. Truncated SET_FEATURES */
+    char byte;
+    int sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_SET_FEATURES, NULL, 0);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+    CU_ASSERT(!saw_set_features_log.load());
+
+    /* 2. Truncated GET_INFLIGHT_FD */
+    sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_GET_INFLIGHT_FD, NULL, 0);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+
+    /* 3. Truncated SET_INFLIGHT_FD (with expected 1 fd) */
+    int fd = memfd_create("vdev_test_inflight", MFD_CLOEXEC);
+    CU_ASSERT_FATAL(fd >= 0);
+    sock = client_connect(socket_path.c_str());
+    client_send(sock, VHOST_USER_SET_INFLIGHT_FD, NULL, 0, fd);
+    close(fd);
+    CU_ASSERT(recv(sock, &byte, 1, 0) == 0);
+    close(sock);
+
+    vhd_unregister_blockdev(vdev, unregister_complete, &unregistered);
+    bool released = sem_wait_timeout(&unregistered, 5);
+    CU_ASSERT(released);
+
+    vhd_stop_queue(rq);
+    rq_thread.join();
+
+    if (released) {
+        vhd_release_request_queue(rq);
+        vhd_stop_vhost_server();
+    }
+
+    unlink(socket_path.c_str());
+    rmdir(tmpdir);
+    sem_destroy(&unregistered);
+}
+
+/*
+ * A second GET_INFLIGHT_FD with fewer queues unmaps the old inflight region
+ * and only populates the first num_queues vrings.  The remaining vrings must
+ * not keep dangling inflight_region pointers to the unmapped memory.
+ */
+static void inflight_shrink_num_queues_test(void)
+{
+    struct stop_test_env env;
+
+    stop_test_env_init(&env);
+
+    /*
+     * Use queue_size = 256 so each queue region exceeds one page (4112 bytes),
+     * ensuring the second mapping for 1 queue is smaller than the first for 2.
+     */
+    client_get_inflight_fd(env.sock, 2, 256);
+    client_get_inflight_fd(env.sock, 1, 256);
+
+    struct ctl_query query = {
+        env.vdev,
+        [](struct vhd_vdev *vdev) {
+            return vdev->vrings[0].vq.inflight_region != NULL &&
+                   vdev->vrings[0].vq.inflight_desc_num == 256 &&
+                   vdev->vrings[1].vq.inflight_region == NULL &&
+                   vdev->vrings[1].vq.inflight_desc_num == 0;
+        },
+    };
+    CU_ASSERT(vhd_submit_ctl_work_and_wait(ctl_query_fn, &query));
+
+    /* Starting vring 1 must not dereference unmapped inflight memory. */
+    client_setup_vring(env.sock, 1);
+    client_kick_vring(env.sock, 1, true);
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    stop_test_env_fini(&env, released);
+}
+
+/*
+ * Disconnecting after GET_INFLIGHT_FD before starting any vrings unmaps the
+ * inflight region in vdev_cleanup().  A subsequent client connecting without
+ * inflight support must not dereference dangling inflight_region pointers.
+ */
+static void inflight_cleanup_on_disconnect_test(void)
+{
+    struct stop_test_env env;
+
+    stop_test_env_init(&env);
+
+    client_get_inflight_fd(env.sock, num_queues, queue_size);
+
+    /* Disconnect before starting any vrings so virtio_virtq_release isn't run. */
+    close(env.sock);
+    env.sock = -1;
+
+    wait_in_ctl(env.vdev, [](struct vhd_vdev *vdev) {
+        return vdev->connfd < 0 && vdev->inflight_mem == NULL;
+    });
+
+    struct ctl_query query = {
+        env.vdev,
+        [](struct vhd_vdev *vdev) {
+            return vdev->vrings[0].vq.inflight_region == NULL &&
+                   vdev->vrings[0].vq.inflight_desc_num == 0 &&
+                   vdev->vrings[1].vq.inflight_region == NULL &&
+                   vdev->vrings[1].vq.inflight_desc_num == 0;
+        },
+    };
+    CU_ASSERT(vhd_submit_ctl_work_and_wait(ctl_query_fn, &query));
+
+    /* Reconnect without inflight and start vring 0. */
+    env.sock = client_connect(env.socket_path.c_str());
+    client_setup_device(env.sock);
+    client_setup_vring(env.sock, 0);
+    client_kick_vring(env.sock, 0, true);
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    stop_test_env_fini(&env, released);
+}
+
+/*
+ * SET_INFLIGHT_FD with a header whose desc_num exceeds the mapped per-queue
+ * capacity must mark the virtqueue broken on start rather than scanning past
+ * the mapped slice.
+ */
+static void inflight_set_fd_oversized_desc_num_test(void)
+{
+    struct stop_test_env env;
+    const uint16_t mapped_qsz = queue_size;
+    const size_t region_size = sizeof(struct inflight_split_region) +
+        mapped_qsz * sizeof(struct inflight_split_desc);
+    struct vhost_user_inflight_desc idesc = {};
+
+    stop_test_env_init(&env);
+
+    int fd = memfd_create("vdev_test_bad_inflight", MFD_CLOEXEC);
+    CU_ASSERT_FATAL(fd >= 0);
+    CU_ASSERT_FATAL(ftruncate(fd, region_size) == 0);
+
+    void *buf = mmap(NULL, region_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     fd, 0);
+    CU_ASSERT_FATAL(buf != MAP_FAILED);
+    memset(buf, 0, region_size);
+    struct inflight_split_region *region =
+        (struct inflight_split_region *)buf;
+    region->version = 1;
+    region->desc_num = mapped_qsz * 2;
+    munmap(buf, region_size);
+
+    idesc.mmap_size = region_size;
+    idesc.mmap_offset = 0;
+    idesc.num_queues = 1;
+    idesc.queue_size = mapped_qsz;
+    client_request(env.sock, VHOST_USER_SET_INFLIGHT_FD, idesc, fd);
+    close(fd);
+
+    client_setup_vring(env.sock, 0);
+    client_kick_vring(env.sock, 0, true);
+
+    struct ctl_query query = {
+        env.vdev,
+        [](struct vhd_vdev *vdev) {
+            return vdev->vrings[0].vq.broken;
+        },
+    };
+    CU_ASSERT(vhd_submit_ctl_work_and_wait(ctl_query_fn, &query));
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    stop_test_env_fini(&env, released);
+}
+
 int main(void)
 {
     int res = 0;
@@ -970,6 +1251,10 @@ int main(void)
     CU_ADD_TEST(suite, failed_start_vs_disconnect_test);
     CU_ADD_TEST(suite, reconnect_after_drain_test);
     CU_ADD_TEST(suite, vring_kick_reschedule_test);
+    CU_ADD_TEST(suite, truncated_payload_test);
+    CU_ADD_TEST(suite, inflight_shrink_num_queues_test);
+    CU_ADD_TEST(suite, inflight_cleanup_on_disconnect_test);
+    CU_ADD_TEST(suite, inflight_set_fd_oversized_desc_num_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
