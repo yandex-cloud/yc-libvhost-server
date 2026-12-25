@@ -141,6 +141,52 @@ static void client_set_vring_enable(int sock, uint32_t index, bool enable,
     }
 }
 
+static struct vhost_user_inflight_desc client_get_inflight_fd(
+    int sock, uint16_t nqueues, uint16_t qsize)
+{
+    struct vhost_user_inflight_desc req = {};
+    struct {
+        struct vhost_user_msg_hdr hdr;
+        struct vhost_user_inflight_desc desc;
+    } __attribute__((packed)) reply = {};
+    struct iovec iov = {
+        .iov_base = &reply,
+        .iov_len = sizeof(reply),
+    };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr cmsg_align;
+    } control = {};
+    struct msghdr msgh = {};
+    struct cmsghdr *cmsg;
+    int fd = -1;
+
+    req.num_queues = nqueues;
+    req.queue_size = qsize;
+    client_send(sock, VHOST_USER_GET_INFLIGHT_FD, &req, sizeof(req));
+
+    msgh.msg_iov = &iov;
+    msgh.msg_iovlen = 1;
+    msgh.msg_control = &control;
+    msgh.msg_controllen = sizeof(control.buf);
+
+    CU_ASSERT_FATAL(recvmsg(sock, &msgh, MSG_WAITALL) ==
+                    (ssize_t)sizeof(reply));
+    CU_ASSERT_FATAL(reply.hdr.req == VHOST_USER_GET_INFLIGHT_FD);
+    CU_ASSERT_FATAL(reply.hdr.size == sizeof(reply.desc));
+
+    for (cmsg = CMSG_FIRSTHDR(&msgh); cmsg; cmsg = CMSG_NXTHDR(&msgh, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+            break;
+        }
+    }
+    CU_ASSERT_FATAL(fd >= 0);
+    close(fd);
+
+    return reply.desc;
+}
+
 /*
  * Negotiate the features and set up the guest memory. If @memfd_out is given,
  * the guest memory fd is returned there for the caller to fill in and close.
@@ -1046,6 +1092,87 @@ static void truncated_payload_test(void)
     sem_destroy(&unregistered);
 }
 
+/*
+ * A second GET_INFLIGHT_FD with fewer queues unmaps the old inflight region
+ * and only populates the first num_queues vrings.  The remaining vrings must
+ * not keep dangling inflight_region pointers to the unmapped memory.
+ */
+static void inflight_shrink_num_queues_test(void)
+{
+    struct stop_test_env env;
+
+    stop_test_env_init(&env);
+
+    /*
+     * Use queue_size = 256 so each queue region exceeds one page (4112 bytes),
+     * ensuring the second mapping for 1 queue is smaller than the first for 2.
+     */
+    client_get_inflight_fd(env.sock, 2, 256);
+    client_get_inflight_fd(env.sock, 1, 256);
+
+    struct ctl_query query = {
+        env.vdev,
+        [](struct vhd_vdev *vdev) {
+            return vdev->vrings[0].vq.inflight_region != NULL &&
+                   vdev->vrings[1].vq.inflight_region == NULL;
+        },
+    };
+    CU_ASSERT(vhd_submit_ctl_work_and_wait(ctl_query_fn, &query));
+
+    /* Starting vring 1 must not dereference unmapped inflight memory. */
+    client_setup_vring(env.sock, 1);
+    client_kick_vring(env.sock, 1, true);
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    stop_test_env_fini(&env, released);
+}
+
+/*
+ * Disconnecting after GET_INFLIGHT_FD before starting any vrings unmaps the
+ * inflight region in vdev_cleanup().  A subsequent client connecting without
+ * inflight support must not dereference dangling inflight_region pointers.
+ */
+static void inflight_cleanup_on_disconnect_test(void)
+{
+    struct stop_test_env env;
+
+    stop_test_env_init(&env);
+
+    client_get_inflight_fd(env.sock, num_queues, queue_size);
+
+    /* Disconnect before starting any vrings so virtio_virtq_release isn't run. */
+    close(env.sock);
+    env.sock = -1;
+
+    wait_in_ctl(env.vdev, [](struct vhd_vdev *vdev) {
+        return vdev->connfd < 0 && vdev->inflight_mem == NULL;
+    });
+
+    struct ctl_query query = {
+        env.vdev,
+        [](struct vhd_vdev *vdev) {
+            return vdev->vrings[0].vq.inflight_region == NULL &&
+                   vdev->vrings[1].vq.inflight_region == NULL;
+        },
+    };
+    CU_ASSERT(vhd_submit_ctl_work_and_wait(ctl_query_fn, &query));
+
+    /* Reconnect without inflight and start vring 0. */
+    env.sock = client_connect(env.socket_path.c_str());
+    client_setup_device(env.sock);
+    client_setup_vring(env.sock, 0);
+    client_kick_vring(env.sock, 0, true);
+
+    vhd_unregister_blockdev(env.vdev, unregister_complete, &env.unregistered);
+    bool released = sem_wait_timeout(&env.unregistered, 5);
+    CU_ASSERT(released);
+
+    stop_test_env_fini(&env, released);
+}
+
 int main(void)
 {
     int res = 0;
@@ -1067,6 +1194,8 @@ int main(void)
     CU_ADD_TEST(suite, reconnect_after_drain_test);
     CU_ADD_TEST(suite, vring_kick_reschedule_test);
     CU_ADD_TEST(suite, truncated_payload_test);
+    CU_ADD_TEST(suite, inflight_shrink_num_queues_test);
+    CU_ADD_TEST(suite, inflight_cleanup_on_disconnect_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
