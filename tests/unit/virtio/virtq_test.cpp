@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/eventfd.h>
 
 #include <atomic>
 #include <thread>
@@ -541,6 +543,51 @@ static void broken_queue_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void event_idx_used_wrap_test(void)
+{
+    queue_data qdata(4);
+    qdata.used_ring->idx = UINT16_MAX - 1;
+    qdata.avail_ring->idx = UINT16_MAX - 1;
+    qdata.avail_ring->ring[qdata.qsz] = UINT16_MAX; /* used_event */
+
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CU_ASSERT_FATAL(fd >= 0);
+
+    virtio_virtq vq;
+    qdata.attach_virtq(&vq);
+    vq.has_event_idx = true;
+    vq.notify_fd = fd;
+
+    auto complete_one = [&]() {
+        uint16_t head = qdata.build_descriptor_chain({
+            {0x00001000, 0x1000, iodir::device_write},
+        });
+        qdata.publish_avail(head);
+        int res = qdata.kick_virtq(&vq, [&](virtio_iov *iov) {
+            qdata.commit_buffers(&vq, iov, 1);
+        });
+        CU_ASSERT(res == 0);
+    };
+
+    eventfd_t count = 0;
+    complete_one();
+    CU_ASSERT(qdata.used_ring->idx == UINT16_MAX);
+    CU_ASSERT(qdata.used_ring->ring[2].len == 1);
+    validate_inflight_region(qdata, UINT16_MAX);
+    CU_ASSERT(eventfd_read(fd, &count) == -1 && errno == EAGAIN);
+
+    /* Only the completion starting at used_event should notify. */
+    complete_one();
+    CU_ASSERT(qdata.used_ring->idx == 0);
+    CU_ASSERT(qdata.used_ring->ring[3].len == 1);
+    validate_inflight_region(qdata, 0);
+    CU_ASSERT(eventfd_read(fd, &count) == 0);
+    CU_ASSERT(count == 1);
+
+    virtio_virtq_release(&vq);
+    close(fd);
+}
+
 /* This is the main test for the inflight/reconnect functionality.
  * The general steps are as follows:
  *   - Submit 10 requests and leave them in the inflight state.
@@ -938,6 +985,7 @@ int main(void)
     CU_ADD_TEST(suite, bad_indirect_descriptor_test);
     CU_ADD_TEST(suite, bad_indirect_descriptor_table_size_test);
     CU_ADD_TEST(suite, broken_queue_test);
+    CU_ADD_TEST(suite, event_idx_used_wrap_test);
     CU_ADD_TEST(suite, inflight_base_test);
     CU_ADD_TEST(suite, inflight_recover_test);
     CU_ADD_TEST(suite, inflight_used_id_toctou_test);
