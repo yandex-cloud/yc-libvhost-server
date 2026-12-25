@@ -901,19 +901,21 @@ static int vhost_set_features(struct vhd_vdev *vdev, const void *payload,
 {
     uint16_t i;
     const uint64_t *features = payload;
-    bool has_event_idx = has_feature(*features, VIRTIO_F_RING_EVENT_IDX);
-    bool has_vring_enable = has_feature(*features, VHOST_USER_F_PROTOCOL_FEATURES);
-
+    bool has_event_idx;
+    bool has_vring_enable;
     uint64_t supported_features = vdev->supported_features;
     uint64_t changed_features;
-
-    VHD_OBJ_INFO(vdev, "SET_FEATURES: features 0x%" PRIx64, *features);
 
     if (num_fds || size < sizeof(*features)) {
         VHD_OBJ_ERROR(vdev, "malformed message size=%zu #fds=%zu", size,
                       num_fds);
         return -EINVAL;
     }
+
+    VHD_OBJ_INFO(vdev, "SET_FEATURES: features 0x%" PRIx64, *features);
+
+    has_event_idx = has_feature(*features, VIRTIO_F_RING_EVENT_IDX);
+    has_vring_enable = has_feature(*features, VHOST_USER_F_PROTOCOL_FEATURES);
 
     if (*features & ~supported_features) {
         VHD_OBJ_ERROR(vdev, "requested unsupported features 0x%" PRIx64,
@@ -1855,8 +1857,8 @@ static int vhost_get_inflight_fd(struct vhd_vdev *vdev, const void *payload,
 {
     const struct vhost_user_inflight_desc *idesc = payload;
     struct vhost_user_inflight_desc reply = {};
-    size_t queue_region_size = vring_inflight_buf_size(idesc->queue_size);
-    size_t mmap_size = queue_region_size * idesc->num_queues;
+    size_t queue_region_size;
+    size_t mmap_size;
     int fd;
     int ret;
 
@@ -1870,6 +1872,9 @@ static int vhost_get_inflight_fd(struct vhd_vdev *vdev, const void *payload,
         VHD_OBJ_ERROR(vdev, "not allowed once vrings are started");
         return -EISCONN;
     }
+
+    queue_region_size = vring_inflight_buf_size(idesc->queue_size);
+    mmap_size = queue_region_size * idesc->num_queues;
 
     fd = memfd_create("vhost_get_inflight_fd", MFD_CLOEXEC);
     if (fd == -1) {
@@ -1905,7 +1910,7 @@ static int vhost_set_inflight_fd(struct vhd_vdev *vdev, const void *payload,
                                  size_t size, const int *fds, size_t num_fds)
 {
     const struct vhost_user_inflight_desc *idesc = payload;
-    size_t queue_region_size = vring_inflight_buf_size(idesc->queue_size);
+    size_t queue_region_size;
     int ret;
 
     if (num_fds != 1 || size < sizeof(*idesc)) {
@@ -1918,6 +1923,8 @@ static int vhost_set_inflight_fd(struct vhd_vdev *vdev, const void *payload,
         VHD_OBJ_ERROR(vdev, "not allowed once vrings are started");
         return -EISCONN;
     }
+
+    queue_region_size = vring_inflight_buf_size(idesc->queue_size);
 
     /* we never create inflight with non-zero mmap_offset */
     if (idesc->mmap_offset) {
