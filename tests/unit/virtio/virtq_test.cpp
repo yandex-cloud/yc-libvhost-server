@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/eventfd.h>
@@ -1334,6 +1335,61 @@ static void inflight_overprovisioned_region_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void inflight_resubmit_large_desc_num_test(void)
+{
+    int res;
+    /* 32768 * sizeof(inflight_resubmit) = 512 KiB, larger than the 256 KiB
+     * thread stack below, so alloca() overflows the stack. */
+    queue_data qdata(32768);
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    qdata.attach_virtq(&vq);
+
+    struct resubmit_ctx {
+        queue_data *qdata;
+        virtio_virtq *vq;
+        virtio_iov *iov;
+        int res;
+    } ctx = { &qdata, &vq, nullptr, -1 };
+
+    pthread_attr_t attr;
+    pthread_t thread;
+    CU_ASSERT_FATAL(pthread_attr_init(&attr) == 0);
+    CU_ASSERT_FATAL(pthread_attr_setstacksize(&attr, 256 * 1024) == 0);
+    CU_ASSERT_FATAL(pthread_create(&thread, &attr, [](void *arg) -> void * {
+        auto *c = (struct resubmit_ctx *)arg;
+        c->res = c->qdata->kick_virtq(c->vq, [&](virtio_iov *got) {
+            c->iov = got;
+        });
+        return NULL;
+    }, &ctx) == 0);
+    CU_ASSERT_FATAL(pthread_join(thread, NULL) == 0);
+    pthread_attr_destroy(&attr);
+
+    CU_ASSERT(ctx.res == 0);
+    CU_ASSERT(ctx.iov != nullptr);
+    if (ctx.iov) {
+        CU_ASSERT(virtio_iov_get_head(ctx.iov) == head);
+        qdata.commit_buffers(&vq, ctx.iov, 0);
+    }
+
+    virtio_virtq_release(&vq);
+}
+
 int main(void)
 {
     int res = 0;
@@ -1376,6 +1432,7 @@ int main(void)
     CU_ADD_TEST(suite, inflight_reconnect_small_desc_num_test);
     CU_ADD_TEST(suite, inflight_reconnect_large_desc_num_test);
     CU_ADD_TEST(suite, inflight_overprovisioned_region_test);
+    CU_ADD_TEST(suite, inflight_resubmit_large_desc_num_test);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();
