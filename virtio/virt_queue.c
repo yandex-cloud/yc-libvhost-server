@@ -709,7 +709,7 @@ static bool virtq_need_notify(struct virtio_virtq *vq,
          * From The Device) and check for used packets in the transmit path
          * of following packets.
          */
-        return !(vq->avail->flags & VIRTQ_AVAIL_F_NO_INTERRUPT);
+        return !(catomic_read(&vq->avail->flags) & VIRTQ_AVAIL_F_NO_INTERRUPT);
     }
 
     /*
