@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-#include <alloca.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <inttypes.h>
@@ -344,8 +343,12 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
     }
 
     desc_num = vq->inflight_desc_num;
+    if (!desc_num) {
+        return 0;
+    }
+
     cnt = 0;
-    resubmit_array = alloca(sizeof(*resubmit_array) * desc_num);
+    resubmit_array = vhd_calloc(desc_num, sizeof(*resubmit_array));
     for (i = 0; i < desc_num; i++) {
         if (vq->inflight_region->desc[i].inflight) {
             resubmit_array[cnt].counter = vq->inflight_region->desc[i].counter;
@@ -363,7 +366,8 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         if (head >= vq->qsz) {
             VHD_OBJ_ERROR(vq, "resubmit desc %u: head %u past queue size %u",
                           i, head, vq->qsz);
-            return -ERANGE;
+            res = -ERANGE;
+            break;
         }
 
         res = virtq_dequeue_one(vq, head, handle_buffers_cb, arg, true);
@@ -372,6 +376,7 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         }
     }
 
+    vhd_free(resubmit_array);
     return res;
 }
 
