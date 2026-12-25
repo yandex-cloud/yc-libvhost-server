@@ -755,14 +755,9 @@ static void inflight_recover_test(void)
         heads_committed.push_back(head);
     }
 
-    /* Make the inflight memory region inconsistent. */
-    /* Simulate disconnect in virtq_commit_buffers() after
-     *   vq->used->idx++;
-     * disconnect before:
-     *   virtq_inflight_used_commit(vq, used->id);
-     * To do it, let's revert the changes in the inflight buffer.
-     *   vq->inflight_region->desc[head].inflight = 0;
-     *   vq->inflight_region->used_idx = vq->used->idx;
+    /*
+     * Simulate a disconnect after publishing the new used index but
+     * before recording the completion in the inflight region.
      */
     struct inflight_split_region *ireg = qdata.get_inflight_region();
     struct inflight_split_desc *idesc =

@@ -168,7 +168,8 @@ static void virtq_inflight_used_update(struct virtio_virtq *vq, uint16_t head)
 }
 
 /* Post commit inflight descriptor handling. */
-static void virtq_inflight_used_commit(struct virtio_virtq *vq, uint16_t head)
+static void virtq_inflight_used_commit(struct virtio_virtq *vq,
+                                       uint16_t head, uint16_t used_idx)
 {
     if (!vq->inflight_region) {
         return;
@@ -187,7 +188,7 @@ static void virtq_inflight_used_commit(struct virtio_virtq *vq, uint16_t head)
      * inflight region so only a compiler barrier is necessary.
      */
     barrier();
-    vq->inflight_region->used_idx = catomic_read(&vq->used->idx);
+    vq->inflight_region->used_idx = used_idx;
 }
 
 /*
@@ -604,7 +605,7 @@ static void vhd_log_buffers(struct vhd_memory_log *log,
 static void vhd_log_modified(struct virtio_virtq *vq,
                              struct vhd_memory_map *mm,
                              struct virtio_iov *iov,
-                             uint16_t used_idx)
+                             uint16_t used_slot)
 {
     /* log modifications of buffers in descr */
     vhd_log_buffers(vq->log, mm, iov);
@@ -617,7 +618,7 @@ static void vhd_log_modified(struct virtio_virtq *vq,
         /* log modification of used->ring[idx] */
         vhd_mark_gpa_range_dirty(vq->log,
                                  vq->used_gpa_base +
-                                 offsetof(struct virtq_used, ring[used_idx]),
+                                 offsetof(struct virtq_used, ring[used_slot]),
                                  sizeof(vq->used->ring[0]));
     }
 }
@@ -629,7 +630,8 @@ static void virtq_do_notify(struct virtio_virtq *vq)
     }
 }
 
-static bool virtq_need_notify(struct virtio_virtq *vq)
+static bool virtq_need_notify(struct virtio_virtq *vq,
+                              uint16_t old_used_idx)
 {
     if (!vq->has_event_idx) {
         /*
@@ -652,16 +654,15 @@ static bool virtq_need_notify(struct virtio_virtq *vq)
      * Note: code below assumes that virtq_notify is always called
      * per one completion, and never per batch.
      */
-    return virtq_get_used_event(vq) ==
-           (uint16_t)(catomic_read(&vq->used->idx) - 1);
+    return virtq_get_used_event(vq) == old_used_idx;
 }
 
-static void virtq_notify(struct virtio_virtq *vq)
+static void virtq_notify(struct virtio_virtq *vq, uint16_t old_used_idx)
 {
     /* expose used ring entries before checking used event */
     smp_mb();
 
-    if (virtq_need_notify(vq)) {
+    if (virtq_need_notify(vq, old_used_idx)) {
         virtq_do_notify(vq);
     }
 }
@@ -671,25 +672,28 @@ void virtq_push(struct virtio_virtq *vq, struct virtio_iov *iov, uint32_t len)
     /* Put buffer head index and len into used ring */
     struct virtq_iov_private *priv = containerof(iov, struct virtq_iov_private,
                                                  iov);
-    uint16_t used_idx = catomic_read(&vq->used->idx) % vq->qsz;
-    struct virtq_used_elem *used = &vq->used->ring[used_idx];
+    uint16_t old_used_idx = catomic_read(&vq->used->idx);
+    uint16_t new_used_idx = old_used_idx + 1;
+    uint16_t used_slot = old_used_idx % vq->qsz;
+    struct virtq_used_elem *used = &vq->used->ring[used_slot];
+
     used->id = priv->used_head;
     used->len = len;
 
     virtq_inflight_used_update(vq, priv->used_head);
 
     smp_wmb();                  /* barrier pair [A] */
-    catomic_set(&vq->used->idx, catomic_read(&vq->used->idx) + 1);
+    catomic_set(&vq->used->idx, new_used_idx);
 
-    virtq_inflight_used_commit(vq, priv->used_head);
+    virtq_inflight_used_commit(vq, priv->used_head, new_used_idx);
     VHD_OBJ_DEBUG(vq, "head = %d", priv->used_head);
 
     /* use memmap the request was started with rather than the current one */
     if (vq->log) {
-        vhd_log_modified(vq, priv->mm, &priv->iov, used_idx);
+        vhd_log_modified(vq, priv->mm, &priv->iov, used_slot);
     }
 
-    virtq_notify(vq);
+    virtq_notify(vq, old_used_idx);
     vq->stat.metrics.request_completed++;
 }
 
