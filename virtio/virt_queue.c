@@ -261,6 +261,12 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 
     idx = vq->inflight_region->last_batch_head;
     while (batch_size) {
+        if (idx >= desc_num) {
+            VHD_OBJ_ERROR(vq, "inflight desc idx %u past desc_num %u",
+                          idx, desc_num);
+            mark_broken(vq);
+            return;
+        }
         vq->inflight_region->desc[idx].inflight = 0;
         idx = vq->inflight_region->desc[idx].next;
         batch_size--;
