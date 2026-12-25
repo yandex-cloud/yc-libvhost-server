@@ -207,6 +207,7 @@ static void virtq_inflight_used_commit(struct virtio_virtq *vq,
  */
 static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 {
+    uint16_t used_idx;
     uint16_t batch_size;
     uint16_t idx;
 
@@ -222,19 +223,28 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
         }
     }
 
+    used_idx = catomic_read(&vq->used->idx);
+
     /* fresh inflight region (not a reconnect) */
     if (!vq->req_cnt) {
         goto out;
     }
 
-    batch_size = catomic_read(&vq->used->idx) - vq->inflight_region->used_idx;
+    batch_size = used_idx - vq->inflight_region->used_idx;
     if (!batch_size) {
         /* Last batch was sent successfully. Nothing to update. */
         goto out;
     }
 
     /* we don't do batching for now */
-    VHD_ASSERT(batch_size == 1);
+    if (batch_size > 1) {
+        VHD_OBJ_ERROR(vq,
+                      "unexpected inflight batch size %u (used_idx %u, "
+                      "inflight used_idx %u)",
+                      batch_size, used_idx, vq->inflight_region->used_idx);
+        mark_broken(vq);
+        return;
+    }
 
     idx = vq->inflight_region->last_batch_head;
     while (batch_size) {
@@ -245,7 +255,7 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 
 out:
     vq->req_cnt++;
-    vq->inflight_region->used_idx = catomic_read(&vq->used->idx);
+    vq->inflight_region->used_idx = used_idx;
 }
 
 static void virtio_virtq_reset_stat(struct virtio_virtq *vq)
