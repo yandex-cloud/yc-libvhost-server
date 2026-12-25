@@ -1802,12 +1802,19 @@ static void inflight_mem_init(void *buf, size_t queue_region_size,
 
 static void inflight_mem_cleanup(struct vhd_vdev *vdev)
 {
+    uint16_t i;
+
     if (!vdev->inflight_mem) {
         return;
     }
 
+    for (i = 0; i < vdev->num_queues; i++) {
+        vdev->vrings[i].vq.inflight_region = NULL;
+    }
+
     munmap(vdev->inflight_mem, vdev->inflight_size);
     vdev->inflight_mem = NULL;
+    vdev->inflight_size = 0;
 }
 
 static int inflight_mmap_region(struct vhd_vdev *vdev, int fd,
