@@ -26,7 +26,7 @@ struct virtq_iov_private {
 
 static inline uint16_t virtq_get_used_event(struct virtio_virtq *vq)
 {
-    return vq->avail->ring[vq->qsz];
+    return catomic_read(&vq->avail->ring[vq->qsz]);
 }
 
 static inline le16 *virtq_avail_event_ptr(struct virtio_virtq *vq)
@@ -187,7 +187,7 @@ static void virtq_inflight_used_commit(struct virtio_virtq *vq, uint16_t head)
      * inflight region so only a compiler barrier is necessary.
      */
     barrier();
-    vq->inflight_region->used_idx = vq->used->idx;
+    vq->inflight_region->used_idx = catomic_read(&vq->used->idx);
 }
 
 /*
@@ -217,7 +217,7 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
         goto out;
     }
 
-    batch_size = vq->used->idx - vq->inflight_region->used_idx;
+    batch_size = catomic_read(&vq->used->idx) - vq->inflight_region->used_idx;
     if (!batch_size) {
         /* Last batch was sent successfully. Nothing to update. */
         goto out;
@@ -235,7 +235,7 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 
 out:
     vq->req_cnt++;
-    vq->inflight_region->used_idx = vq->used->idx;
+    vq->inflight_region->used_idx = catomic_read(&vq->used->idx);
 }
 
 static void virtio_virtq_reset_stat(struct virtio_virtq *vq)
@@ -652,7 +652,8 @@ static bool virtq_need_notify(struct virtio_virtq *vq)
      * Note: code below assumes that virtq_notify is always called
      * per one completion, and never per batch.
      */
-    return virtq_get_used_event(vq) == (uint16_t)(vq->used->idx - 1);
+    return virtq_get_used_event(vq) ==
+           (uint16_t)(catomic_read(&vq->used->idx) - 1);
 }
 
 static void virtq_notify(struct virtio_virtq *vq)
@@ -670,7 +671,7 @@ void virtq_push(struct virtio_virtq *vq, struct virtio_iov *iov, uint32_t len)
     /* Put buffer head index and len into used ring */
     struct virtq_iov_private *priv = containerof(iov, struct virtq_iov_private,
                                                  iov);
-    uint16_t used_idx = vq->used->idx % vq->qsz;
+    uint16_t used_idx = catomic_read(&vq->used->idx) % vq->qsz;
     struct virtq_used_elem *used = &vq->used->ring[used_idx];
     used->id = priv->used_head;
     used->len = len;
@@ -678,7 +679,7 @@ void virtq_push(struct virtio_virtq *vq, struct virtio_iov *iov, uint32_t len)
     virtq_inflight_used_update(vq, priv->used_head);
 
     smp_wmb();                  /* barrier pair [A] */
-    vq->used->idx++;
+    catomic_set(&vq->used->idx, catomic_read(&vq->used->idx) + 1);
 
     virtq_inflight_used_commit(vq, priv->used_head);
     VHD_OBJ_DEBUG(vq, "head = %d", priv->used_head);
