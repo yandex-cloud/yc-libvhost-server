@@ -1810,6 +1810,7 @@ static void inflight_mem_cleanup(struct vhd_vdev *vdev)
 
     for (i = 0; i < vdev->num_queues; i++) {
         vdev->vrings[i].vq.inflight_region = NULL;
+        vdev->vrings[i].vq.inflight_desc_num = 0;
     }
 
     munmap(vdev->inflight_mem, vdev->inflight_size);
@@ -1818,7 +1819,8 @@ static void inflight_mem_cleanup(struct vhd_vdev *vdev)
 }
 
 static int inflight_mmap_region(struct vhd_vdev *vdev, int fd,
-                                size_t queue_region_size, uint16_t num_queues)
+                                size_t queue_region_size, uint16_t queue_size,
+                                uint16_t num_queues)
 {
     size_t mmap_size = queue_region_size * num_queues;
     int ret;
@@ -1841,6 +1843,7 @@ static int inflight_mmap_region(struct vhd_vdev *vdev, int fd,
 
     for (i = 0; i < num_queues; i++) {
         vdev->vrings[i].vq.inflight_region = buf + i * queue_region_size;
+        vdev->vrings[i].vq.inflight_desc_num = queue_size;
     }
 
     vdev->inflight_mem = buf;
@@ -1896,7 +1899,8 @@ static int vhost_get_inflight_fd(struct vhd_vdev *vdev, const void *payload,
                       strerror(-ret));
         goto out;
     }
-    ret = inflight_mmap_region(vdev, fd, queue_region_size, idesc->num_queues);
+    ret = inflight_mmap_region(vdev, fd, queue_region_size, idesc->queue_size,
+                               idesc->num_queues);
     if (ret) {
         goto out;
     }
@@ -1947,7 +1951,7 @@ static int vhost_set_inflight_fd(struct vhd_vdev *vdev, const void *payload,
     }
 
     ret = inflight_mmap_region(vdev, fds[0], queue_region_size,
-                               idesc->num_queues);
+                               idesc->queue_size, idesc->num_queues);
     if (ret < 0) {
         return ret;
     }

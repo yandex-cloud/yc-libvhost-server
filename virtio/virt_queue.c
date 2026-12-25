@@ -207,6 +207,7 @@ static void virtq_inflight_used_commit(struct virtio_virtq *vq,
  */
 static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
 {
+    uint16_t desc_num;
     uint16_t used_idx;
     uint16_t batch_size;
     uint16_t idx;
@@ -216,8 +217,20 @@ static void virtq_inflight_reconnect_update(struct virtio_virtq *vq)
         return;
     }
 
+    desc_num = vq->inflight_region->desc_num;
+    if (desc_num < vq->qsz || desc_num > vq->inflight_desc_num) {
+        VHD_OBJ_ERROR(vq,
+                      "invalid inflight desc_num %u (queue size %u, "
+                      "mapped capacity %u)",
+                      desc_num, vq->qsz, vq->inflight_desc_num);
+        mark_broken(vq);
+        return;
+    }
+
+    vq->inflight_desc_num = desc_num;
+
     /* Initialize the global req counter for the inflight descriptors. */
-    for (idx = 0; idx < vq->inflight_region->desc_num; idx++) {
+    for (idx = 0; idx < desc_num; idx++) {
         if (vq->inflight_region->desc[idx].counter > vq->req_cnt) {
             vq->req_cnt = vq->inflight_region->desc[idx].counter;
         }
@@ -324,7 +337,7 @@ static int virtq_inflight_resubmit(struct virtio_virtq *vq,
         return 0;
     }
 
-    desc_num = vq->inflight_region->desc_num;
+    desc_num = vq->inflight_desc_num;
     cnt = 0;
     resubmit_array = alloca(sizeof(*resubmit_array) * desc_num);
     for (i = 0; i < desc_num; i++) {

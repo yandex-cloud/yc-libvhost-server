@@ -133,6 +133,7 @@ struct queue_data {
             .last_avail = used_ring->idx,
             .notify_fd = -1,
             .inflight_region = inflight_region,
+            .inflight_desc_num = qsz,
         };
 
         virtio_virtq_init(vq);
