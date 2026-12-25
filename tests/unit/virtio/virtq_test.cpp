@@ -1222,6 +1222,41 @@ static void inflight_reconnect_bad_batch_size_test(void)
     virtio_virtq_release(&vq);
 }
 
+static void inflight_reconnect_oob_last_batch_head_test(void)
+{
+    int res;
+    queue_data qdata;
+    virtio_virtq vq;
+    virtio_iov *iov = nullptr;
+
+    qdata.attach_virtq(&vq);
+
+    uint16_t head = qdata.build_descriptor_chain({
+        {0x00001000, 0x1000},
+    });
+    qdata.publish_avail(head);
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *got) { iov = got; });
+    CU_ASSERT(res == 0);
+    CU_ASSERT(iov != nullptr);
+
+    virtio_virtq_release(&vq);
+    virtio_free_iov(iov);
+
+    struct inflight_split_region *ireg = qdata.get_inflight_region();
+    uint16_t orig_used_idx = ireg->used_idx;
+    qdata.used_ring->idx = orig_used_idx + 1;
+    ireg->last_batch_head = ireg->desc_num;
+
+    qdata.attach_virtq(&vq);
+    CU_ASSERT(virtq_is_broken(&vq));
+    CU_ASSERT(ireg->used_idx == orig_used_idx);
+
+    res = qdata.kick_virtq(&vq, [&](virtio_iov *) { CU_FAIL("should not run"); });
+    CU_ASSERT(res == -ENODEV);
+
+    virtio_virtq_release(&vq);
+}
+
 static void inflight_reconnect_small_desc_num_test(void)
 {
     int res;
@@ -1337,6 +1372,7 @@ int main(void)
     CU_ADD_TEST(suite, event_idx_avail_event_log_sync_test);
     CU_ADD_TEST(suite, event_idx_avail_event_log_empty_kick_test);
     CU_ADD_TEST(suite, inflight_reconnect_bad_batch_size_test);
+    CU_ADD_TEST(suite, inflight_reconnect_oob_last_batch_head_test);
     CU_ADD_TEST(suite, inflight_reconnect_small_desc_num_test);
     CU_ADD_TEST(suite, inflight_reconnect_large_desc_num_test);
     CU_ADD_TEST(suite, inflight_overprovisioned_region_test);
