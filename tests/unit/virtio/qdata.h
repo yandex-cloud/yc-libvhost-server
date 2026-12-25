@@ -40,6 +40,7 @@ struct q_iovec {
 
 struct queue_data {
     uint16_t qsz;
+    uint16_t inflight_desc_num;
     std::vector<struct virtq_desc> descriptors;
     std::vector<uint8_t> avail;
     std::vector<uint8_t> used;
@@ -52,8 +53,10 @@ struct queue_data {
     uint16_t next_free_desc = 0;
     uint16_t last_used_idx = 0;
 
-    explicit queue_data(uint16_t num_desc = default_queue_size) :
+    explicit queue_data(uint16_t num_desc = default_queue_size,
+                        uint16_t num_inflight_desc = 0) :
         qsz(num_desc),
+        inflight_desc_num(num_inflight_desc ? num_inflight_desc : num_desc),
         descriptors(qsz),
         avail(sizeof(virtq_avail) + sizeof(uint16_t) * qsz
               + sizeof(uint16_t)),
@@ -74,12 +77,12 @@ struct queue_data {
         used_ring->idx = 0;
 
         size_t inflight_size = sizeof(struct inflight_split_region) +
-            sizeof(struct inflight_split_desc) * qsz;
+            sizeof(struct inflight_split_desc) * inflight_desc_num;
         inflight_region =
             (struct inflight_split_region *) ::operator new(inflight_size);
         memset(inflight_region, 0, inflight_size);
         inflight_region->version = 0x1;
-        inflight_region->desc_num = num_desc;
+        inflight_region->desc_num = inflight_desc_num;
     }
 
     ~queue_data()
@@ -133,7 +136,7 @@ struct queue_data {
             .last_avail = used_ring->idx,
             .notify_fd = -1,
             .inflight_region = inflight_region,
-            .inflight_desc_num = qsz,
+            .inflight_desc_num = inflight_desc_num,
         };
 
         virtio_virtq_init(vq);
