@@ -897,6 +897,39 @@ static void getid_test()
     }
 }
 
+static uint64_t get_capacity(virtio_blk_dev *dev)
+{
+    uint64_t capacity = 0;
+    CU_ASSERT(virtio_blk_get_config(dev, &capacity, sizeof(capacity), 0) ==
+              sizeof(capacity));
+    return capacity;
+}
+
+static void resize_capacity_test()
+{
+    // Capacity is in 512-byte sectors regardless of the logical sector size.
+    for (uint32_t sector_size : {0, 512, 1024, 4096}) {
+        vhd_bdev_info bdev{};
+        virtio_blk_dev dev{};
+
+        bdev.serial = default_disk_id;
+        bdev.block_size = 4096;
+        bdev.sector_size = sector_size;
+        bdev.total_blocks = 256;
+        bdev.num_queues = 1;
+
+        virtio_blk_init_dev(&dev, &bdev);
+        CU_ASSERT(get_capacity(&dev) == 2048);
+        CU_ASSERT(virtio_blk_get_total_blocks(&dev) == 256);
+
+        virtio_blk_set_total_blocks(&dev, 512);
+        CU_ASSERT(get_capacity(&dev) == 4096);
+        CU_ASSERT(virtio_blk_get_total_blocks(&dev) == 512);
+
+        virtio_blk_destroy_dev(&dev);
+    }
+}
+
 static void discard_no_discard_support_test()
 {
     test_bdev bdev(default_block_size, default_block_count,
@@ -1335,6 +1368,7 @@ int main()
     CU_ADD_TEST(suite, bad_request_layout_test);
     CU_ADD_TEST(suite, bad_iodir_test);
     CU_ADD_TEST(suite, getid_test);
+    CU_ADD_TEST(suite, resize_capacity_test);
     CU_ADD_TEST(suite, discard_no_discard_support_test);
     CU_ADD_TEST(suite, write_zeroes_no_write_zeroes_support_test);
     CU_ADD_TEST(suite, unaligned_header_test);

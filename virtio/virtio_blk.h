@@ -61,6 +61,9 @@ struct virtio_blk_dev {
 
     /* blk config data generated on init from bdev */
     struct virtio_blk_config config;
+
+    /* Number of 512-byte virtio sectors per physical block */
+    uint32_t sectors_per_block;
 };
 
 /**
